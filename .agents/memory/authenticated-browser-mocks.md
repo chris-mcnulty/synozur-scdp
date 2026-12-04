@@ -20,3 +20,9 @@ For isolated component browser checks, an intercepted HTML document can load rea
 **Why:** Loading the complete project page can require unrelated API fixtures. Direct component imports avoid those dependencies, but Vite's React refresh preamble and optimized dependency interop still apply; otherwise the harness can fail before the component mounts.
 
 **How to apply:** Include the React refresh preamble, derive optimized dependency URLs from the running app's transformed modules, and preserve their import conventions. In this environment the optimized React DOM client requires the default export's `createRoot`, not a named ESM import. Treat these failures as harness issues rather than changing production code to accommodate them.
+
+Historical success messages are not evidence that the current mutation finished.
+
+**Why:** Repeated actions can leave identical success text in an audit/history view. A wait for that text can pass before the next write and refresh finish, making subsequent interactions race.
+
+**How to apply:** Synchronize browser tests to the current mutation response and its pending controls, rather than an older success string.

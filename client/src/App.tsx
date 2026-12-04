@@ -25,6 +25,7 @@ import VendorInvoices from "@/pages/vendor-invoices";
 import VendorInvoiceDetail from "@/pages/vendor-invoice-detail";
 import MyVendorInvoices from "@/pages/my-vendor-invoices";
 import Billing from "@/pages/billing";
+import BillingReconciliation from "@/pages/billing-reconciliation";
 import BatchDetail from "@/pages/batch-detail";
 import RateManagement from "@/pages/rate-management";
 import Users from "@/pages/users";
@@ -382,6 +383,13 @@ function Router() {
       </Route>
       <Route path="/billing">
         {user ? <Billing /> : <Redirect to="/login" />}
+      </Route>
+      <Route path="/billing-reconciliation">
+        {user ? (
+          <PermissionGuard allowedRoles={["admin", "billing-admin"]}>
+            <BillingReconciliation />
+          </PermissionGuard>
+        ) : <Redirect to="/login" />}
       </Route>
       <Route path="/billing/batches/:batchId">
         {user ? <BatchDetail /> : <Redirect to="/login" />}

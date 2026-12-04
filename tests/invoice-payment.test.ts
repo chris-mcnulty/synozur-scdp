@@ -24,7 +24,7 @@ vi.mock("../server/db", async () => {
       const builder: any = {
         from(t: any) { table = t; return builder; },
         where() { return builder; }, innerJoin() { return builder; },
-        orderBy() { return builder; }, limit() { return builder; },
+        orderBy() { return builder; }, limit() { return builder; }, for() { return builder; },
         then(resolve: any, reject: any) { return Promise.resolve(result()).then(resolve, reject); },
       };
       return builder;
@@ -39,6 +39,7 @@ vi.mock("../server/db", async () => {
       return { rows: [{ id: "batch-id", batchId: "SYNTHETIC", projectAmount: "1000", paymentAmount: "16014.69" }] };
     },
   };
+  db.transaction = async (callback: any) => callback(db);
   return { db };
 });
 vi.mock("../server/storage", async () => {

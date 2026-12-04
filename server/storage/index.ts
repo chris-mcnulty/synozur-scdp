@@ -506,7 +506,7 @@ export interface IStorage {
   updateBatchAsOfDate(batchId: string, asOfDate: string, userId: string): Promise<InvoiceBatch>;
 
   // Resync billed flags for expenses/time entries that are in finalized invoice batches
-  resyncBilledFlags(): Promise<{
+  resyncBilledFlags(tenantId: string): Promise<{
     expensesSynced: number;
     timeEntriesSynced: number;
     expensesAlreadyCorrect: number;

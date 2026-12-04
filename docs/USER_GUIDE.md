@@ -2,7 +2,20 @@
 
 **Welcome to Constellation - The Synozur Consulting Delivery Platform**
 
-Version 2.8 | Last Updated: November 23, 2026
+Version 2.8 | Last Updated: December 4, 2026
+
+## Billing Reconciliation
+
+Admins and billing administrators can open **Financial → Billing Reconciliation**
+to review milestones, fixed-fee/T&M hours, expenses, invoice links and unresolved
+manual billed flags by project. Select eligible rows, preview, then confirm an
+existing-invoice link, explicit fixed-fee coverage, or external billing evidence.
+Expenses require separate opt-in; currencies, services and reimbursements stay
+separate. External references do not prove payment. History supports reasoned
+safe reversal without changing original effort, amounts, approvals, receipts or
+recognized revenue. Protected billing edits/resync may require reversal first.
+See [the reconciliation guide](docs/BILLING_RECONCILIATION.md) for eligibility,
+multiple milestones on one invoice, permissions, setup and operational limits.
 
 ---
 

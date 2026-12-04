@@ -2157,6 +2157,47 @@ export const invoiceLines = pgTable("invoice_lines", {
   createdAt: timestamp("created_at").notNull().default(sql`now()`),
 });
 
+// Additive reconciliation provenance. Source rows are retained; reversals close
+// allocations rather than deleting the history.
+export const billingReconciliations = pgTable("billing_reconciliations", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  tenantId: varchar("tenant_id").notNull().references(() => tenants.id),
+  projectId: varchar("project_id").notNull().references(() => projects.id),
+  action: text("action").notNull(),
+  reason: text("reason").notNull(),
+  reference: text("reference"),
+  billedDate: date("billed_date"),
+  invoiceId: text("invoice_id").references(() => invoiceBatches.batchId),
+  milestoneId: varchar("milestone_id").references(() => projectMilestones.id),
+  actorId: varchar("actor_id").notNull().references(() => users.id),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  reversedAt: timestamp("reversed_at"),
+  reversedBy: varchar("reversed_by").references(() => users.id),
+  reversalReason: text("reversal_reason"),
+  request: jsonb("request").notNull(),
+}, table => ({ tenantIdx: index("billing_reconciliation_tenant_idx").on(table.tenantId, table.projectId) }));
+
+export const billingReconciliationAllocations = pgTable("billing_reconciliation_allocations", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  reconciliationId: varchar("reconciliation_id").notNull().references(() => billingReconciliations.id),
+  tenantId: varchar("tenant_id").notNull().references(() => tenants.id),
+  projectId: varchar("project_id").notNull().references(() => projects.id),
+  kind: text("kind").notNull(),
+  sourceId: varchar("source_id").notNull(),
+  timeEntryId: varchar("time_entry_id").references(() => timeEntries.id),
+  expenseId: varchar("expense_id").references(() => expenses.id),
+  paymentMilestoneId: varchar("payment_milestone_id").references(() => projectMilestones.id),
+  amount: decimal("amount", { precision: 12, scale: 2 }).notNull(),
+  currency: varchar("currency", { length: 3 }).notNull(),
+  label: text("label").notNull(),
+  before: jsonb("before").notNull(),
+  after: jsonb("after").notNull(),
+  active: boolean("active").notNull().default(true),
+}, table => ({
+  activeSource: uniqueIndex("billing_reconciliation_active_source").on(table.kind, table.sourceId).where(sql`${table.active} = true`),
+  tenantIdx: index("billing_reconciliation_allocation_tenant_idx").on(table.tenantId, table.projectId),
+}));
+
 // Invoice adjustments
 export const invoiceAdjustments = pgTable("invoice_adjustments", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),

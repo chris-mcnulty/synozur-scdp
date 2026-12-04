@@ -3,8 +3,18 @@
 
 **Version:** 2.8
 
-**Last Updated:** November 23, 2026
+**Last Updated:** December 4, 2026
 **Document Type:** Employee User Guide
+
+## Billing Reconciliation
+
+For admins and billing administrators, **Financial → Billing Reconciliation**
+provides a complete project review inventory rather than only ready-to-invoice
+items. Preview selected existing-invoice links, fixed-fee coverage or external
+billing evidence; opt into expenses explicitly. Draft/nonbillable items remain
+review-only, fixed-fee effort is not extra revenue, and external billing does not
+prove payment. Audited reversal restores only the event's billing attribution.
+See [the full workflow and limits](../BILLING_RECONCILIATION.md).
 
 ---
 

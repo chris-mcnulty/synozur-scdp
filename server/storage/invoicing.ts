@@ -33,6 +33,7 @@ import { generateInvoicePDF } from "./pdf-generation";
 import { convertCurrency } from '../exchange-rates.js';
 import { isCommercialTimeRecoverable } from "../lib/commercial-buckets.js";
 import { calculateInvoiceTotals, invoiceLineAmount } from "@shared/invoice-totals";
+import { assertNoInvoiceReconciliation } from "../lib/billing-reconciliation";
 
 export const invoicingMethods: ThisType<IStorage & {
   generateInvoiceForProject(tx: any, batchId: string, projectId: string, startDate: string, endDate: string, batchType?: string): Promise<any>;
@@ -308,6 +309,9 @@ export const invoicingMethods: ThisType<IStorage & {
   },
 
   async updateInvoiceBatch(batchId: string, updates: Partial<InsertInvoiceBatch>): Promise<InvoiceBatch> {
+    if (Object.keys(updates).some(key => !["pdfFileId", "notes", "glInvoiceNumber", "exportedToQBO", "exportedAt"].includes(key))) {
+      await assertNoInvoiceReconciliation(batchId);
+    }
     // First check if the batch exists and is not finalized
     const [batch] = await db
       .select()
@@ -401,11 +405,12 @@ export const invoicingMethods: ThisType<IStorage & {
     paymentNotes?: string;
     updatedBy: string | null;
   }): Promise<InvoiceBatch> {
-    // First check if the batch exists and is finalized
-    const [batch] = await db
+    return db.transaction(async (tx) => {
+    // Serialize payment changes with reconciliation preview/commit.
+    const [batch] = await tx
       .select()
       .from(invoiceBatches)
-      .where(eq(invoiceBatches.batchId, batchId));
+      .where(eq(invoiceBatches.batchId, batchId)).for("update");
     
     if (!batch) {
       throw new Error(`Invoice batch ${batchId} not found`);
@@ -438,13 +443,65 @@ export const invoicingMethods: ThisType<IStorage & {
       updateData.paymentNotes = paymentData.paymentNotes;
     }
 
-    const [updatedBatch] = await db
+    const [updatedBatch] = await tx
       .update(invoiceBatches)
       .set(updateData)
       .where(eq(invoiceBatches.batchId, batchId))
       .returning();
 
+    if (batch.tenantId) {
+      // Serialize background payment sync with reversal as well as API writes.
+      // Reversal locks the event before its sources; obtain the same event lock
+      // before reading allocation/payment provenance or updating those sources.
+      await tx.execute(sql`
+        SELECT r.id FROM billing_reconciliations r
+         WHERE r.tenant_id = ${batch.tenantId} AND r.invoice_id = ${batchId}
+           AND r.reversed_at IS NULL
+         ORDER BY r.id FOR UPDATE`);
+      if (paymentData.paymentStatus === "paid") {
+        // A manual/external billed flag is not proof that this invoice paid an
+        // expense. Only authoritative native links and direct invoice allocations
+        // may update the client-paid marker; fixed-fee coverage alone may not.
+        await tx.execute(sql`
+          UPDATE expenses e SET client_paid_at = now()
+            FROM projects p
+           WHERE p.id = e.project_id AND p.tenant_id = ${batch.tenantId}
+             AND e.billable = true AND e.billed_flag = true
+             AND e.client_paid_at IS NULL
+             AND (
+               EXISTS (
+                 SELECT 1 FROM invoice_lines l
+                  WHERE l.batch_id = ${batchId} AND l.project_id = p.id
+                    AND l.type = 'expense' AND l.source_expense_id = e.id
+               )
+               OR EXISTS (
+                 SELECT 1 FROM billing_reconciliation_allocations a
+                   JOIN billing_reconciliations r ON r.id = a.reconciliation_id
+                  WHERE a.expense_id = e.id AND a.kind = 'expense'
+                    AND a.project_id = p.id AND a.active = true
+                    AND a.tenant_id = ${batch.tenantId}
+                    AND r.tenant_id = ${batch.tenantId}
+                    AND r.action = 'invoice' AND r.invoice_id = ${batchId}
+                    AND r.reversed_at IS NULL
+               )
+             )`);
+      }
+      // Reconciled milestones follow billing/payment facts, not receipts or
+      // recognition. Keep the invoice's payment date exactly as recorded.
+      await tx.execute(sql`
+        UPDATE project_milestones m
+           SET invoice_status = ${paymentData.paymentStatus === "paid" ? "paid" : "invoiced"}
+          FROM billing_reconciliation_allocations a
+          JOIN billing_reconciliations r ON r.id = a.reconciliation_id
+          JOIN projects p ON p.id = a.project_id
+         WHERE a.payment_milestone_id = m.id AND a.active = true
+           AND r.invoice_id = ${batchId}
+           AND a.tenant_id = ${batch.tenantId}
+           AND r.tenant_id = ${batch.tenantId}
+           AND p.tenant_id = ${batch.tenantId}`);
+    }
     return convertDecimalFieldsToNumbers(updatedBatch);
+    });
   },
 
   async getInvoiceLinesForBatch(batchId: string): Promise<(InvoiceLine & {
@@ -487,6 +544,7 @@ export const invoicingMethods: ThisType<IStorage & {
   },
 
   async deleteInvoiceLinesForBatch(batchId: string): Promise<void> {
+    await assertNoInvoiceReconciliation(batchId);
     await db.delete(invoiceLines).where(eq(invoiceLines.batchId, batchId));
   },
 
@@ -533,7 +591,8 @@ export const invoicingMethods: ThisType<IStorage & {
       let totalAmount = 0;
 
       // Get the batch details to determine date range and type
-      const [batch] = await tx.select().from(invoiceBatches).where(eq(invoiceBatches.batchId, batchId));
+      const [batch] = await tx.select().from(invoiceBatches).where(eq(invoiceBatches.batchId, batchId)).for("update");
+      await assertNoInvoiceReconciliation(batchId, tx);
       if (!batch) {
         throw new Error(`Invoice batch ${batchId} not found`);
       }
@@ -878,7 +937,8 @@ export const invoicingMethods: ThisType<IStorage & {
 
   async unfinalizeBatch(batchId: string, force = false, actorUserId?: string): Promise<InvoiceBatch> {
     return await db.transaction(async (tx) => {
-      const [batch] = await tx.select().from(invoiceBatches).where(eq(invoiceBatches.batchId, batchId));
+      const [batch] = await tx.select().from(invoiceBatches).where(eq(invoiceBatches.batchId, batchId)).for("update");
+      await assertNoInvoiceReconciliation(batchId, tx);
       
       if (!batch) {
         throw new Error(`Invoice batch ${batchId} not found`);
@@ -1395,12 +1455,20 @@ export const invoicingMethods: ThisType<IStorage & {
     return rate;
   },
 
-  async resyncBilledFlags(): Promise<{
+  async resyncBilledFlags(tenantId: string): Promise<{
     expensesSynced: number;
     timeEntriesSynced: number;
     expensesAlreadyCorrect: number;
     timeEntriesAlreadyCorrect: number;
   }> {
+    if (!tenantId) throw new Error("An active tenant is required to resync billing flags.");
+    const protectedRows = await db.execute(sql`
+      SELECT r.id FROM billing_reconciliations r
+      JOIN projects p ON p.id = r.project_id AND p.tenant_id = ${tenantId}
+      WHERE r.tenant_id = ${tenantId} AND r.reversed_at IS NULL LIMIT 1`);
+    if (protectedRows.rows.length) {
+      throw new Error("Billing resync is blocked while this tenant has active reconciliations. Reverse them first; no billing flags were changed.");
+    }
     let expensesSynced = 0;
     let timeEntriesSynced = 0;
     let expensesAlreadyCorrect = 0;
@@ -1413,7 +1481,8 @@ export const invoicingMethods: ThisType<IStorage & {
       batchId: invoiceLines.batchId,
     })
     .from(invoiceLines)
-    .innerJoin(invoiceBatches, eq(invoiceLines.batchId, invoiceBatches.batchId))
+    .innerJoin(invoiceBatches, and(eq(invoiceLines.batchId, invoiceBatches.batchId), eq(invoiceBatches.tenantId, tenantId)))
+    .innerJoin(projects, and(eq(projects.id, invoiceLines.projectId), eq(projects.tenantId, tenantId)))
     .where(eq(invoiceBatches.status, 'finalized'));
 
     const expenseIdsToMark = new Set<string>();
@@ -1438,7 +1507,9 @@ export const invoicingMethods: ThisType<IStorage & {
     .where(and(
       eq(invoiceBatches.status, 'finalized'),
       eq(invoiceLines.type, 'expense'),
-      isNull(invoiceLines.sourceExpenseId)
+      isNull(invoiceLines.sourceExpenseId),
+      eq(invoiceBatches.tenantId, tenantId),
+      sql`exists (select 1 from projects p where p.id = ${invoiceLines.projectId} and p.tenant_id = ${tenantId})`
     ));
 
     // For each unmatched line, try to find the matching expense by amount + project + date in description
@@ -1485,7 +1556,9 @@ export const invoicingMethods: ThisType<IStorage & {
     .where(and(
       eq(invoiceBatches.status, 'finalized'),
       eq(invoiceLines.type, 'time'),
-      isNull(invoiceLines.sourceTimeEntryId)
+      isNull(invoiceLines.sourceTimeEntryId),
+      eq(invoiceBatches.tenantId, tenantId),
+      sql`exists (select 1 from projects p where p.id = ${invoiceLines.projectId} and p.tenant_id = ${tenantId})`
     ));
 
     for (const line of unmatchedTimeLines) {
@@ -1964,6 +2037,7 @@ export const invoicingMethods: ThisType<IStorage & {
   },
 
   async deleteInvoiceBatch(batchId: string, options?: { force?: boolean }): Promise<void> {
+    await assertNoInvoiceReconciliation(batchId);
     const [batch] = await db.select()
       .from(invoiceBatches)
       .where(eq(invoiceBatches.batchId, batchId));

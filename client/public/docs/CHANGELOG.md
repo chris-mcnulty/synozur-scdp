@@ -19,6 +19,21 @@ Version history and release notes for Constellation, organized from newest to ol
 
 ### Version 2.8 (November 23, 2026)
 
+**Integrated update — December 4, 2026: Project Billing Reconciliation**
+
+- Admins/billing admins can review project-grouped milestones, time (including
+  fixed-fee effort), expenses, existing coverage and unresolved legacy flags.
+- Explicit selected/all-matching previews support existing finalized invoice
+  allocation (including several milestones per invoice), fixed-fee coverage and
+  external invoice evidence, with separate expense inclusion and currencies.
+- Actor/reason/allocation history, safe undo, stale-preview/conflict rejection
+  and protected billing mutations preserve original work and accounting facts.
+  External references establish billing only; paid invoices retain payment dates.
+- No cleanup runs on publish and no action creates invoices, receipts, emails,
+  external accounting objects or recognized revenue.
+
+See [workflow, permissions and operational limits](BILLING_RECONCILIATION.md).
+
 **Release Date:** 2026-11-23
 **Status:** Integrated release candidate — deployment requires separate approval
 **Codename:** Planning & Reporting

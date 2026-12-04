@@ -3,9 +3,26 @@
 
 **Version:** 2.8
 
-**Last Updated:** November 23, 2026
+**Last Updated:** December 4, 2026
 **Document Type:** System Administrator Reference  
 **Audience:** SCDP System Administrators
+
+## Billing Reconciliation operations
+
+Active tenant membership, not a client-provided tenant ID, authorizes admin and
+billing-admin cleanup at **Financial → Billing Reconciliation**. The additive
+audit/allocation tables preserve native invoice links and unresolved legacy
+flags; no business rows are automatically reconciled by build, startup or
+publishing. Production schema changes remain owned by Publish.
+
+Preview/commit uses tenant serialization and source/invoice locks. Multiple
+milestones can consume one existing finalized invoice's service capacity;
+expenses consume separate capacity and require explicit inclusion. Payment
+updates synchronize linked milestone status but never recognition or receipts.
+Source/project mutations, invoice unfinalize/regeneration and unscoped resync
+may be blocked until the affected event is reversed. History is retained after
+undo; later native invoice activity prevents unsafe reversal.
+See [operator limits and verification](../BILLING_RECONCILIATION.md).
 
 ---
 

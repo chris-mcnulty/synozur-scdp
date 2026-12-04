@@ -27,6 +27,7 @@ import { registerPayrollRoutes } from "./routes/payroll.js";
 import { registerDistributionRoutes } from "./routes/distribution.js";
 import { registerEstimateRoutes, generateRetainerPaymentMilestones } from "./routes/estimates.js";
 import { registerInvoiceRoutes } from "./routes/invoices.js";
+import { registerBillingReconciliationRoutes, registerReconciliationMutationGuard } from "./routes/billing-reconciliation.js";
 import { registerHubSpotRoutes } from "./routes/hubspot.js";
 import { registerQuickbooksRoutes } from "./routes/quickbooks.js";
 import { registerTenantStorageRoutes } from "./routes/tenant-storage.js";
@@ -149,6 +150,8 @@ export async function registerRoutes(app: Express): Promise<void> {
 
   // Apply plan enforcement middleware globally for all subsequent API routes
   app.use("/api", enforcePlanStatus);
+  registerReconciliationMutationGuard(app, requireAuth);
+  registerBillingReconciliationRoutes(app, { requireAuth, requireRole });
   
   // Start SSO token refresh scheduler
   startTokenRefreshScheduler();

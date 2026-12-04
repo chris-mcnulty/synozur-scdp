@@ -6,6 +6,7 @@ import { PRODUCT_RELEASE } from "../shared/release";
 const mirrors: Record<string, string[]> = {
   "docs/USER_GUIDE.md": ["client/public/USER_GUIDE.md", "client/public/docs/USER_GUIDE.md"],
   "docs/CHANGELOG.md": ["client/public/docs/CHANGELOG.md"],
+  "docs/BILLING_RECONCILIATION.md": ["client/public/docs/BILLING_RECONCILIATION.md"],
 };
 const write = process.argv.includes("--write");
 for (const [source, targets] of Object.entries(mirrors)) {

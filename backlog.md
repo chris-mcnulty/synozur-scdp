@@ -5,6 +5,11 @@
 
 ## Integrated in source — product release 2.8
 
+- [x] Project Billing Reconciliation: project-grouped milestone/time/expense
+  inventory, explicit previewed invoice/fixed-fee/external reconciliation,
+  currency-specific allocations, tenant authorization, history and safe reversal.
+  See [workflow and operational limits](docs/BILLING_RECONCILIATION.md).
+
 - [x] Revenue Forecast: tenant-scoped finance/leadership service-delivery planning,
   separate bookings/currencies, CRM deduplication and shared source assumptions.
 - [x] Historical estimate intelligence: deterministic advisory comparisons from

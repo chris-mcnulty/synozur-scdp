@@ -682,7 +682,9 @@ export function registerInvoiceRoutes(app: Express, deps: InvoiceRouteDeps) {
 
   app.post("/api/billing/resync-billed-flags", deps.requireAuth, deps.requireRole(["admin"]), async (req, res) => {
     try {
-      const result = await storage.resyncBilledFlags();
+      const tenantId = (req.user as any)?.activeTenantId || req.user?.primaryTenantId || req.user?.tenantId;
+      if (!tenantId) return res.status(403).json({ message: "Select an active tenant." });
+      const result = await storage.resyncBilledFlags(tenantId);
       res.json({
         message: "Billed flags resync completed",
         ...result
@@ -1976,38 +1978,9 @@ export function registerInvoiceRoutes(app: Express, deps: InvoiceRouteDeps) {
         updatedBy: userId,
       });
 
-      if (validatedData.paymentStatus === 'paid') {
-        try {
-          const batchLines = await storage.getInvoiceLinesForBatch(batchId);
-          const expenseLineProjectIds = batchLines
-            .filter((line: any) => line.type === 'expense')
-            .map((line: any) => line.projectId);
-
-          if (expenseLineProjectIds.length > 0) {
-            const batchDetails = await storage.getInvoiceBatchByBatchId(batchId);
-            if (batchDetails) {
-              const billedExpenses = await db.select({ id: expenses.id })
-                .from(expenses)
-                .where(and(
-                  eq(expenses.billable, true),
-                  eq(expenses.billedFlag, true),
-                  inArray(expenses.projectId, [...new Set(expenseLineProjectIds)]),
-                  gte(expenses.date, batchDetails.startDate),
-                  lte(expenses.date, batchDetails.endDate),
-                  isNull(expenses.clientPaidAt)
-                ));
-
-              const expenseIds = billedExpenses.map(e => e.id);
-              if (expenseIds.length > 0) {
-                await storage.setExpensesClientPaid(expenseIds);
-                console.log(`[INVOICE_PAYMENT] Auto-flagged ${expenseIds.length} expenses as client-paid for batch ${batchId}`);
-              }
-            }
-          }
-        } catch (flagError) {
-          console.error("[INVOICE_PAYMENT] Failed to auto-flag expenses as client-paid:", flagError);
-        }
-      }
+      // Expense payment attribution is performed atomically by storage using
+      // exact native source links or active allocations to this invoice.
+      // A billed flag and overlapping project/date range are never evidence.
 
       const tenantId = getUserTenantId(req);
       if (tenantId) {

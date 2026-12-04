@@ -501,6 +501,11 @@ export default function Billing() {
             <p className="text-muted-foreground" data-testid="billing-subtitle">
               Create invoice batches and manage client billing
             </p>
+            {(user?.role === 'admin' || user?.role === 'billing-admin') && (
+              <Link href="/billing-reconciliation" className="mt-2 inline-flex items-center gap-1.5 text-sm font-medium text-primary underline-offset-4 hover:underline">
+                <FileText className="h-4 w-4" />Review billing reconciliation
+              </Link>
+            )}
           </div>
           <div className="flex space-x-3">
             <Dialog open={newBatchOpen} onOpenChange={setNewBatchOpen}>
