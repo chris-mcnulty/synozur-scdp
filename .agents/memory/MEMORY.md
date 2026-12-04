@@ -28,3 +28,4 @@
 - [Planner webhook limits](planner-webhook-expiration.md) — Graph rejects Planner plan subscriptions; corrected expiry and successful callback validation do not establish resource support.
 - [Planner test safety](planner-production-verification.md) — reopening completed tasks changes read-only completion timestamps; restoring progress does not fully restore history.
 - [Test runner transforms](test-runner-transforms.md) — the test runner can bundle a different Vite than the app; JSX options must match the runner's transform engine.
+- [Document asset loading](document-asset-loading.md) — published bundles change asset-relative paths; verify embedded logos and image readiness before saving PDFs.

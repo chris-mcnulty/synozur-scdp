@@ -13,6 +13,7 @@ import { notify } from "../services/notification-service.js";
 import { graphClient } from "../services/graph-client.js";
 import type { DocumentMetadata } from "../services/local-file-storage.js";
 import { toPendingReceiptInsert, toDateString, toDecimalString, toExpenseInsert } from "../utils/storageMappers.js";
+import { invoiceAssetRoot, invoicePlatformLogo, waitForInvoiceLogos } from "../services/invoice-branding.js";
 
 interface ExpenseRouteDeps {
   requireAuth: any;
@@ -1719,21 +1720,14 @@ export function registerExpenseRoutes(app: Express, deps: ExpenseRouteDeps) {
       
       const __filename = fileURLToPath(import.meta.url);
       const __dirname = path.dirname(__filename);
-      const projectRoot = path.resolve(__dirname, '../..');
+      const projectRoot = invoiceAssetRoot();
       const templatePath = path.join(projectRoot, 'server', 'contractor-invoice-template.html');
       const templateSource = fs.readFileSync(templatePath, 'utf8');
       const template = Handlebars.compile(templateSource);
 
       const effectiveInvoiceNumber = invoiceNumber || `EXP-${report.reportNumber}`;
 
-      let synozurLogoDataUri: string | undefined;
-      try {
-        const logoPath = path.join(projectRoot, 'client', 'src', 'assets', 'logos', 'SA-Logo-Horizontal-color.png');
-        const logoBuffer = fs.readFileSync(logoPath);
-        synozurLogoDataUri = `data:image/png;base64,${logoBuffer.toString('base64')}`;
-      } catch {
-        // logo not available — footer degrades gracefully
-      }
+      const synozurLogoDataUri = invoicePlatformLogo();
 
       const templateData = {
         contractorBusinessName,
@@ -1784,16 +1778,19 @@ export function registerExpenseRoutes(app: Express, deps: ExpenseRouteDeps) {
         ]
       });
 
-      const page = await browser.newPage();
-      await page.setContent(html, { waitUntil: 'networkidle0' });
-      
-      const pdfBuffer = await page.pdf({
-        format: 'Letter',
-        printBackground: true,
-        margin: { top: '0.25in', right: '0.25in', bottom: '0.25in', left: '0.25in' }
-      });
-
-      await browser.close();
+      let pdfBuffer: Uint8Array;
+      try {
+        const page = await browser.newPage();
+        await page.setContent(html, { waitUntil: 'networkidle0' });
+        await waitForInvoiceLogos(page);
+        pdfBuffer = await page.pdf({
+          format: 'Letter',
+          printBackground: true,
+          margin: { top: '0.25in', right: '0.25in', bottom: '0.25in', left: '0.25in' }
+        });
+      } finally {
+        await browser.close();
+      }
 
       // Merge any PDF receipt attachments onto the end of the invoice
       let pdfBuf = Buffer.from(pdfBuffer);

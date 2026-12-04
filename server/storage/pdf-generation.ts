@@ -15,18 +15,7 @@ import { normalizeAmount, round2 } from "./helpers";
 import { receiptStorage } from "../services/receipt-storage";
 import { normalizeReceiptBatch, type NormalizedReceipt } from "../services/receipt-normalizer";
 import { calculateInvoiceTotals } from "@shared/invoice-totals";
-
-const __pdfGenFilename = fileURLToPath(import.meta.url);
-const __pdfGenDirname = path.dirname(__pdfGenFilename);
-const _pdfGenProjectRoot = path.resolve(__pdfGenDirname, '..', '..');
-let _synozurLogoDataUri: string | undefined;
-try {
-  const _logoPath = path.join(_pdfGenProjectRoot, 'client', 'src', 'assets', 'logos', 'SA-Logo-Horizontal-color.png');
-  const _logoBuffer = fs.readFileSync(_logoPath);
-  _synozurLogoDataUri = `data:image/png;base64,${_logoBuffer.toString('base64')}`;
-} catch {
-  // logo file not available — footer will degrade gracefully
-}
+import { invoicePlatformLogo, invoiceCompanyLogo, waitForInvoiceLogos } from "../services/invoice-branding";
 
 function formatDateInTimezone(date: Date, timezone: string): string {
   try {
@@ -501,7 +490,7 @@ export async function generateInvoicePDF(params: {
   const templateData = {
     // Company info
     companyName: companySettings.companyName || 'Your Company Name',
-    companyLogo: companySettings.companyLogo,
+    companyLogo: invoiceCompanyLogo(companySettings.companyLogo),
     companyAddress: companySettings.companyAddress,
     companyPhone: companySettings.companyPhone,
     companyEmail: companySettings.companyEmail,
@@ -510,7 +499,7 @@ export async function generateInvoicePDF(params: {
     paymentTerms: batch.paymentTerms || companySettings.paymentTerms,
     // Show Constellation footer (tenant-level setting, defaults to true)
     showConstellationFooter: companySettings.showConstellationFooter ?? true,
-    synozurLogoDataUri: _synozurLogoDataUri,
+    synozurLogoDataUri: (companySettings.showConstellationFooter ?? true) ? invoicePlatformLogo() : undefined,
     
     // Batch info
     batchId: batch.batchId,
@@ -674,6 +663,7 @@ export async function generateInvoicePDF(params: {
     
     // Use 'domcontentloaded' instead of 'networkidle0' for faster rendering
     await page.setContent(html, { waitUntil: 'domcontentloaded' });
+    await waitForInvoiceLogos(page);
     
     const pdf = await page.pdf({
       format: 'A4',
