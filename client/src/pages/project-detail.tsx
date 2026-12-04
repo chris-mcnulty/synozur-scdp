@@ -1705,6 +1705,7 @@ export default function ProjectDetail() {
   // Payment milestone state
   const [showPaymentMilestoneDialog, setShowPaymentMilestoneDialog] = useState(false);
   const [editingPaymentMilestone, setEditingPaymentMilestone] = useState<any>(null);
+  const [paymentMilestoneInvoiceStatus, setPaymentMilestoneInvoiceStatus] = useState('planned');
   
   // Payment milestone invoice state
   const [generatingInvoiceForMilestone, setGeneratingInvoiceForMilestone] = useState<any>(null);
@@ -6351,6 +6352,7 @@ export default function ProjectDetail() {
                     <Button
                       onClick={() => {
                         setEditingPaymentMilestone(null);
+                        setPaymentMilestoneInvoiceStatus('planned');
                         setShowPaymentMilestoneDialog(true);
                       }}
                       data-testid="button-create-payment-milestone"
@@ -6427,6 +6429,7 @@ export default function ProjectDetail() {
                                           variant="ghost"
                                           onClick={() => {
                                             setEditingPaymentMilestone(pm);
+                                            setPaymentMilestoneInvoiceStatus(pm.invoiceStatus || 'planned');
                                             setShowPaymentMilestoneDialog(true);
                                           }}
                                           data-testid={`button-edit-pm-${pm.id}`}
@@ -8195,7 +8198,7 @@ export default function ProjectDetail() {
               
               <div className="space-y-2">
                 <Label htmlFor="pm-invoice-status">Invoice Status</Label>
-                <Select defaultValue={editingPaymentMilestone?.invoiceStatus || 'planned'}>
+                <Select value={paymentMilestoneInvoiceStatus} onValueChange={setPaymentMilestoneInvoiceStatus}>
                   <SelectTrigger id="pm-invoice-status" data-testid="select-pm-invoice-status">
                     <SelectValue />
                   </SelectTrigger>
@@ -8249,7 +8252,7 @@ export default function ProjectDetail() {
                   const description = (document.getElementById('pm-description') as HTMLTextAreaElement)?.value;
                   const amount = (document.getElementById('pm-amount') as HTMLInputElement)?.value;
                   const targetDate = (document.getElementById('pm-target-date') as HTMLInputElement)?.value;
-                  const invoiceStatus = (document.querySelector('[data-testid="select-pm-invoice-status"] [role="combobox"]') as any)?.textContent?.toLowerCase() || 'planned';
+                  const invoiceStatus = paymentMilestoneInvoiceStatus;
                   
                   if (!name || !amount) {
                     toast({
