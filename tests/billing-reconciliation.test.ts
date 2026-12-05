@@ -3,7 +3,7 @@ import express from "express";
 import type { Server } from "node:http";
 vi.mock("../server/db", () => ({ db: {}, pool: {} }));
 import { reconciliationFilters, reconciliationRequest, type ReconciliationRow } from "../shared/billing-reconciliation";
-import { chooseRows, effectiveBasis, filterRows, invoiceCapacity, summarize } from "../server/lib/billing-reconciliation";
+import { chooseRows, effectiveBasis, filterRows, invoiceCapacity, summarize, reconciliationInvoiceOption, milestoneBillingStatus } from "../server/lib/billing-reconciliation";
 import { registerBillingReconciliationRoutes } from "../server/routes/billing-reconciliation";
 
 const row = (patch: Partial<ReconciliationRow> = {}): ReconciliationRow => ({
@@ -18,6 +18,26 @@ const request = (patch: any = {}) => reconciliationRequest.parse({
 });
 const data = (rows = [row()]) => ({ rows, projectRows: [{ project: { id: "p", clientId: "c" } }], raw: new Map(), batches: [], lines: [], active: [] });
 describe("Reconciliation selection and financial semantics", () => {
+  it("shows billing and payment evidence independently of delivery progress", () => {
+    const source = { status: "not-started", invoiceStatus: "planned" };
+    expect(milestoneBillingStatus(source, { status: "finalized", paymentStatus: "paid" })).toBe("paid");
+    expect(milestoneBillingStatus(source, { status: "finalized", paymentStatus: "unpaid" })).toBe("invoiced");
+    expect(milestoneBillingStatus(source, { status: "draft", paymentStatus: "paid" })).toBe("planned");
+    expect(source).toEqual({ status: "not-started", invoiceStatus: "planned" });
+  });
+  it("invoice choices include business dates and the discount/tax-inclusive invoice amount", () => {
+    expect(reconciliationInvoiceOption({
+      batchId: "INV", glInvoiceNumber: "10094", totalAmount: "1000", discountAmount: "100",
+      taxAmount: "90", startDate: "2026-09-01", endDate: "2026-09-30", asOfDate: "2026-10-01",
+      quoteCurrency: "USD", paymentStatus: "paid", paymentDate: "2026-10-29",
+    }, [])).toMatchObject({
+      reference: "10094", amount: 990, startDate: "2026-09-01", endDate: "2026-09-30",
+      invoiceDate: "2026-10-01", paymentStatus: "paid", paymentDate: "2026-10-29",
+    });
+    expect(reconciliationInvoiceOption({ batchId: "INV", totalAmount: "100", taxRate: "10" },
+      [{ batchId: "INV", amount: "80", taxable: true }, { batchId: "INV", amount: "20", taxable: false }]
+    ).amount).toBe(108);
+  });
   it("uses calendar-valid ordered business dates and rejects caller tenant IDs", () => {
     expect(reconciliationFilters.safeParse({ startDate: "2026-02-30" }).success).toBe(false);
     expect(reconciliationFilters.safeParse({ startDate: "2026-12-01", endDate: "2026-11-01" }).success).toBe(false);
@@ -37,6 +57,11 @@ describe("Reconciliation selection and financial semantics", () => {
     expect(() => chooseRows(data(), request({ filters: { startDate: "2026-11-02" } }))).toThrow(/no longer match/);
     expect(() => chooseRows(data(), request({ filters: { projectId: "other" } }))).toThrow(/conflicts/);
     expect(filterRows(data().rows, data().projectRows, { basis: "tm" })).toHaveLength(0);
+    expect(filterRows(data().rows, data().projectRows, { kind: "milestone" })).toHaveLength(0);
+    expect(filterRows(data().rows, data().projectRows, { kind: "time" })).toHaveLength(1);
+    expect(() => chooseRows(data(), request({ filters: { kind: "expense" } }))).toThrow(/no longer match/);
+    expect(reconciliationFilters.safeParse({ kind: "expense" }).success).toBe(true);
+    expect(reconciliationFilters.safeParse({ kind: "other" }).success).toBe(false);
   });
   it("refuses duplicate, covered, unapproved and nonbillable explicit rows", () => {
     expect(() => chooseRows(data(), request({ selection: { keys: ["time:a", "time:a"] } }))).toThrow(/duplicate/);

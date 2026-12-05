@@ -11,6 +11,23 @@ import {
 } from "@shared/billing-reconciliation";
 import { db } from "../db";
 import { isCommercialTimeRecoverable } from "./commercial-buckets";
+import { calculateInvoiceTotals, invoiceLineAmount } from "@shared/invoice-totals";
+
+export function reconciliationInvoiceOption(batch: any, lines: any[]) {
+  const taxable = lines.filter(line => line.batchId === batch.batchId && line.taxable !== false)
+    .reduce((sum, line) => sum + invoiceLineAmount(line), 0);
+  return {
+    id: batch.batchId, reference: batch.glInvoiceNumber || batch.batchId,
+    currency: batch.quoteCurrency || "USD", startDate: batch.startDate, endDate: batch.endDate,
+    invoiceDate: batch.asOfDate, amount: batch.totalAmount == null ? null : calculateInvoiceTotals(batch, taxable).gross,
+    paymentStatus: batch.paymentStatus, paymentDate: batch.paymentDate,
+  };
+}
+
+export function milestoneBillingStatus(source: any, invoice?: any) {
+  return invoice?.status === "finalized" ? (invoice.paymentStatus === "paid" ? "paid" : "invoiced")
+    : source.invoiceStatus || "planned";
+}
 
 export class ReconciliationError extends Error {
   constructor(message: string, public status = 409) { super(message); }
@@ -102,6 +119,7 @@ export async function loadInventory(tenantId: string, executor: any = db) {
           invoice?.glInvoiceNumber || invoice?.batchId || source.coveredByMilestoneId || (legacy ? "Unresolved manual billed flag" : null),
         invoiceId: invoice?.batchId || null, paymentStatus: invoice?.paymentStatus || null,
         paymentDate: invoice?.paymentDate || null,
+        billingStatus: kind === "milestone" ? milestoneBillingStatus(source, invoice) : null,
         reimbursementStatus: kind === "expense" ? source.reimbursementStatus || (source.reimbursedAt ? "reimbursed" : "not recorded") : null,
         clientPaid: kind === "expense" ? !!source.clientPaidAt : undefined,
         vendorInvoiceLinked: !!source.vendorInvoiceLineId,
@@ -117,6 +135,7 @@ export async function loadInventory(tenantId: string, executor: any = db) {
 export function filterRows(rows: ReconciliationRow[], projectRows: any[], filters: any) {
   const clientProjects = new Set(projectRows.filter((p: any) => !filters.clientId || p.project.clientId === filters.clientId).map((p: any) => p.project.id));
   return rows.filter(r => clientProjects.has(r.projectId) && (!filters.projectId || filters.projectId === r.projectId) &&
+    (!filters.kind || r.kind === filters.kind) &&
     (!filters.startDate || (r.date != null && r.date >= filters.startDate)) &&
     (!filters.endDate || (r.date != null && r.date <= filters.endDate)) &&
     (!filters.basis || r.basis === filters.basis) && (!filters.state || r.state === filters.state));

@@ -10,6 +10,12 @@ Admins and billing administrators can open **Financial → Billing Reconciliatio
 to review milestones, fixed-fee/T&M hours, expenses, invoice links and unresolved
 manual billed flags by project. Select eligible rows, preview, then confirm an
 existing-invoice link, explicit fixed-fee coverage, or external billing evidence.
+Use **Item type** to filter milestones, time entries or expenses. Invoice choices
+show the billing period, invoice date, full invoice amount and payment status.
+Milestone **Billing** and **Delivery** statuses are separate: not-started delivery
+does not mean unbilled. Already-linked rows cannot be billed again here.
+Confirmed invoice/external reconciliation sets source time and expense billed
+flags; fixed-fee time coverage records the covering milestone instead.
 Expenses require separate opt-in; currencies, services and reimbursements stay
 separate. External references do not prove payment. History supports reasoned
 safe reversal without changing original effort, amounts, approvals, receipts or

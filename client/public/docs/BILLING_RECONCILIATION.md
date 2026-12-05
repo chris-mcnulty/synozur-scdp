@@ -34,6 +34,21 @@ their selected tenant. A role in a different tenant does not grant access.
 
 ## Three explicit actions
 
+**Item type** filters milestones, time entries or expenses consistently across
+the inventory, totals and selection previews. Already invoice-linked milestones
+show billing status separately from delivery progress and payment status.
+They remain protected from duplicate attribution; correct a reconciliation link
+through its history and reversal rather than billing the item again.
+
+The invoice picker shows the billing period, invoice date and full invoice total
+(including recorded discounts and tax), alongside the reference and payment
+status. This is the full invoice amount, not its unused allocation capacity.
+
+Confirmed invoice links and external billing evidence set `billedFlag` on source
+time entries and expenses. Fixed-fee time coverage instead sets the covering
+milestone, so the time is excluded from further billing without treating its
+effort as additional revenue. Preview alone changes nothing.
+
 Every action requires an explanation of at least five characters, a
 server-calculated **Preview selection**, then **Confirm and record**.
 

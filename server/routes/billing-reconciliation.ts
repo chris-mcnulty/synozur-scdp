@@ -7,6 +7,7 @@ import { reconciliationFilters, selectableForAction } from "@shared/billing-reco
 import {
   commitReconciliation, filterRows, loadInventory, prepareReconciliation,
   reconciliationHistory, reverseReconciliation, summarize, effectiveBasis,
+  reconciliationInvoiceOption,
 } from "../lib/billing-reconciliation";
 
 const tenantFor = (req: any) => req.user?.activeTenantId || req.user?.primaryTenantId || req.user?.tenantId;
@@ -159,7 +160,7 @@ export function registerBillingReconciliationRoutes(app: Express, deps: { requir
     if (!project) return { invoices: [], milestones: [] };
     return {
       invoices: data.batches.filter((b: any) => b.status === "finalized" && data.lines.some((l: any) => l.batchId === b.batchId && l.projectId === projectId))
-        .map((b: any) => ({ id: b.batchId, reference: b.glInvoiceNumber || b.batchId, currency: b.quoteCurrency, paymentStatus: b.paymentStatus, paymentDate: b.paymentDate })),
+        .map((b: any) => reconciliationInvoiceOption(b, data.lines)),
       milestones: data.rows.filter(r => r.projectId === projectId && r.kind === "milestone" && r.approval !== "cancelled" && r.amount > 0 && ["fixed_fee", "retainer"].includes(effectiveBasis(project)))
         .map(r => ({ id: r.id, name: r.label, amount: r.amount, currency: r.currency })),
     };

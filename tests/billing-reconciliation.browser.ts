@@ -95,6 +95,24 @@ export async function verifyReconciliationBrowser(fixture: { tenantId: string; o
     const page = await browser.newPage(); page.on("pageerror", error => errors.push(error.message));
     await page.setViewport({ width: 1440, height: 1100 });
     await page.goto(origin); await page.waitForSelector("h1");
+    for (const [kind, label] of [["milestone", "Milestones"], ["time", "Time entries"], ["expense", "Expenses"]]) {
+      console.log(`Browser verification: filter ${kind}`);
+      await page.click('button[aria-label="Item type"]');
+      const loaded = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/billing/reconciliation" && url.searchParams.get("kind") === kind;
+      });
+      await selectOption(page, label);
+      const result = await (await loaded).json();
+      assert.ok(result.items.length > 0);
+      assert.ok(result.items.every((item: any) => item.kind === kind), `${label} filter must be applied by the server`);
+    }
+    await page.click('button[aria-label="Item type"]');
+    console.log("Browser verification: clear item filter");
+    await selectOption(page, "All item types");
+    // The unfiltered inventory may be restored directly from the query cache.
+    await page.waitForFunction(() => document.querySelector('button[aria-label="Item type"]')?.textContent?.includes("All item types"));
+    console.log("Browser verification: original reconciliation workflows");
     // Expand using the exact summary control instead of mocking its state.
     await page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent?.includes("Synthetic reconciliation project")));
     await page.evaluate(() => [...document.querySelectorAll("button")].find(b => b.textContent?.includes("Synthetic reconciliation project"))?.click());

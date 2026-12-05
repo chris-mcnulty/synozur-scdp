@@ -6,6 +6,7 @@ const businessDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
 }, "Use a valid business date");
 export const reconciliationFilters = z.object({
   clientId: z.string().optional(), projectId: z.string().optional(),
+  kind: z.enum(["milestone", "time", "expense"]).optional(),
   startDate: businessDate.optional(), endDate: businessDate.optional(),
   basis: z.enum(["fixed_fee", "retainer", "tm", "capped_tm"]).optional(),
   state: z.enum(["open", "reconciled", "legacy", "invoice_linked", "covered", "not_ready"]).optional(),
@@ -30,6 +31,7 @@ export type ReconciliationRow = {
   state: string; approval: string; billable: boolean; eligible: boolean;
   source: string | null; invoiceId: string | null; paymentStatus: string | null;
   paymentDate: string | null; fingerprint: string;
+  billingStatus?: string | null;
   reimbursementStatus?: string | null; clientPaid?: boolean; vendorInvoiceLinked?: boolean;
 };
 export type ReconciliationTotals = { currency: string; milestones: number; hours: number; services: number; expenses: number };
