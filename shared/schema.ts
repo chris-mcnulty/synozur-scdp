@@ -5087,6 +5087,7 @@ export const notificationTypeEnum = z.enum([
   'invoice_sent',
   'invoice_paid',
   'raidd_assigned',
+  'payroll_tax_reminder',
 ]);
 export type NotificationType = z.infer<typeof notificationTypeEnum>;
 

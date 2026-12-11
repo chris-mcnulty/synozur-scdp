@@ -31,6 +31,7 @@ import "./invoice-date.spec.js";
 import "./tenant-plan-settings.spec.js";
 import "./import-ledger-schema.spec.js";
 import "./payroll-tax-requirements.spec.js";
+import "./payroll-tax-reminders.spec.js";
 import { run } from "./_harness.js";
 
 await run();

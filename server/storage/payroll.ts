@@ -12,7 +12,7 @@ import {
   payrollRuns, payrollRunItems, payrollGlAccounts, payrollGlMappings,
   payrollAuditLog, payrollTaxJurisdictions, payrollPtoBalances, payrollAchOriginator,
   payrollReimbursementLines, payrollTaxRemittances,
-  users, tenantUsers, timeEntries, expenses,
+  users, tenantUsers, tenants, timeEntries, expenses,
   type PayrollEmployee, type InsertPayrollEmployee,
   type PayrollCompensation, type InsertPayrollCompensation,
   type PayrollPaySchedule, type InsertPayrollPaySchedule,
@@ -1392,6 +1392,132 @@ export const payrollStorage = {
       quarter,
       runItems,
       remittances,
+    });
+  },
+
+  /**
+   * Find all distinct tenants that have at least one finalized payroll run
+   * with a payDate inside [startDate, endDate] (inclusive).
+   * Used by the quarterly payroll tax due-date reminder scheduler.
+   */
+  async listTenantsWithFinalizedRunsInPeriod(
+    startDate: string,
+    endDate: string,
+  ): Promise<Array<{ tenantId: string; tenantName: string }>> {
+    const rows = await db.selectDistinct({
+      tenantId: payrollRuns.tenantId,
+      tenantName: tenants.name,
+    })
+      .from(payrollRuns)
+      .innerJoin(tenants, eq(payrollRuns.tenantId, tenants.id))
+      .where(and(
+        eq(payrollRuns.status, 'finalized'),
+        gte(payrollRuns.payDate, startDate),
+        lte(payrollRuns.payDate, endDate),
+      ));
+    return rows.map(r => ({
+      tenantId: r.tenantId,
+      tenantName: r.tenantName || 'Employer',
+    }));
+  },
+
+  /**
+   * Active payroll admins for a tenant: users with an active tenant_users
+   * membership in one of the Payroll Manager roles ('admin', 'billing-admin',
+   * 'executive') who are active and have an email address.
+   */
+  async listPayrollAdminRecipients(
+    tenantId: string,
+  ): Promise<Array<{ userId: string; name: string; email: string; role: string }>> {
+    const rows = await db.select({
+      userId: users.id,
+      name: users.name,
+      email: users.email,
+      role: tenantUsers.role,
+    })
+      .from(tenantUsers)
+      .innerJoin(users, eq(tenantUsers.userId, users.id))
+      .where(and(
+        eq(tenantUsers.tenantId, tenantId),
+        eq(tenantUsers.status, 'active'),
+        inArray(tenantUsers.role, ['admin', 'billing-admin', 'executive']),
+        eq(users.isActive, true),
+        isNotNull(users.email),
+      ))
+      .orderBy(users.name);
+    return rows
+      .filter(r => Boolean(r.email && r.email.trim()))
+      .map(r => ({
+        userId: r.userId,
+        name: r.name,
+        email: r.email!.trim(),
+        role: r.role,
+      }));
+  },
+
+  /**
+   * Check whether a quarterly tax due-date reminder for (tenant, taxYear, quarter, stage)
+   * has already been sent and recorded in payroll_audit_log.
+   */
+  async hasTaxReminderBeenSent(
+    tenantId: string,
+    taxYear: number,
+    quarter: number,
+    stage: string,
+  ): Promise<boolean> {
+    const entityId = `${taxYear}-Q${quarter}:${stage}`;
+    const [row] = await db.select({ id: payrollAuditLog.id })
+      .from(payrollAuditLog)
+      .where(and(
+        eq(payrollAuditLog.tenantId, tenantId),
+        eq(payrollAuditLog.action, 'tax_due_reminder.sent'),
+        eq(payrollAuditLog.entityType, 'payroll_tax_reminder'),
+        eq(payrollAuditLog.entityId, entityId),
+      ))
+      .limit(1);
+    return Boolean(row);
+  },
+
+  /**
+   * Fetch the most recent sent reminder audit entry for (tenant, taxYear, quarter).
+   */
+  async getLatestTaxReminderAudit(
+    tenantId: string,
+    taxYear: number,
+    quarter: number,
+  ): Promise<PayrollAuditLog | undefined> {
+    const prefix = `${taxYear}-Q${quarter}:`;
+    const [row] = await db.select()
+      .from(payrollAuditLog)
+      .where(and(
+        eq(payrollAuditLog.tenantId, tenantId),
+        eq(payrollAuditLog.action, 'tax_due_reminder.sent'),
+        eq(payrollAuditLog.entityType, 'payroll_tax_reminder'),
+        sql`${payrollAuditLog.entityId} LIKE ${prefix + '%'}`,
+      ))
+      .orderBy(desc(payrollAuditLog.occurredAt))
+      .limit(1);
+    return row;
+  },
+
+  /**
+   * Record that a quarterly tax due-date reminder was sent for (tenant, taxYear, quarter, stage).
+   */
+  async recordTaxReminderSent(
+    tenantId: string,
+    taxYear: number,
+    quarter: number,
+    stage: string,
+    details: Record<string, any>,
+    actorUserId?: string | null,
+  ): Promise<PayrollAuditLog> {
+    return this.appendAudit({
+      tenantId,
+      actorUserId: actorUserId ?? null,
+      action: 'tax_due_reminder.sent',
+      entityType: 'payroll_tax_reminder',
+      entityId: `${taxYear}-Q${quarter}:${stage}`,
+      details,
     });
   },
 

@@ -42,6 +42,7 @@ const DEFAULT_PREFS: Record<string, { inApp: boolean; email: boolean; teams: boo
   invoice_sent:             { inApp: true, email: false, teams: false },
   invoice_paid:             { inApp: true, email: false, teams: false },
   raidd_assigned:           { inApp: true, email: true,  teams: false },
+  payroll_tax_reminder:     { inApp: true, email: true,  teams: false },
   general:                  { inApp: true, email: false, teams: false },
 };
 

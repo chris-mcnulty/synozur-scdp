@@ -2556,7 +2556,7 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps) {
         'project_health_alert', 'raidd_overdue', 'status_report_due', 'ai_budget_alert',
         'project_budget_alert', 'time_reminder', 'expense_reminder',
         'timesheet_submitted', 'timesheet_approved', 'timesheet_rejected',
-        'invoice_sent', 'invoice_paid', 'raidd_assigned', 'general',
+        'invoice_sent', 'invoice_paid', 'raidd_assigned', 'payroll_tax_reminder', 'general',
       ];
 
       const clientMemberships = await db

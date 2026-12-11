@@ -1338,6 +1338,11 @@ export interface IStorage {
   updateTaxRemittance(tenantId: string, id: string, data: Partial<{ status: PayrollTaxRemittanceStatus; amountPaidCents: number; paymentDate: string | null; confirmationReference: string | null; notes: string | null }>, actorUserId: string): Promise<PayrollTaxRemittance | undefined>;
   deleteTaxRemittance(tenantId: string, id: string): Promise<PayrollTaxRemittance | undefined>;
   getTaxRequirements(tenantId: string, year: number, quarter: number | null): Promise<any>;
+  listTenantsWithFinalizedRunsInPeriod(startDate: string, endDate: string): Promise<Array<{ tenantId: string; tenantName: string }>>;
+  listPayrollAdminRecipients(tenantId: string): Promise<Array<{ userId: string; name: string; email: string; role: string }>>;
+  hasTaxReminderBeenSent(tenantId: string, taxYear: number, quarter: number, stage: string): Promise<boolean>;
+  getLatestTaxReminderAudit(tenantId: string, taxYear: number, quarter: number): Promise<PayrollAuditLog | undefined>;
+  recordTaxReminderSent(tenantId: string, taxYear: number, quarter: number, stage: string, details: Record<string, any>, actorUserId?: string | null): Promise<PayrollAuditLog>;
   accruePtoForRun(tenantId: string, runId: string): Promise<void>;
   listPaystubsForEmployee(tenantId: string, employeeId: string): Promise<any[]>;
   getPaystubForEmployee(tenantId: string, employeeId: string, runId: string): Promise<{ run: PayrollRun; item: PayrollRunItem } | null>;

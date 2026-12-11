@@ -24,10 +24,18 @@ function quarterLabel(q: number) {
 
 export default function PayrollTaxForms() {
   const { toast } = useToast();
-  const [requirementsYear, setRequirementsYear] = useState(String(thisYear));
-  const [form941Year, setForm941Year] = useState(String(thisYear));
-  const [form941Quarter, setForm941Quarter] = useState(String(thisQuarter));
-  const [annualYear, setAnnualYear] = useState(String(thisYear));
+  const initialParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const rawYearParam = initialParams?.get('year');
+  const parsedYearParam = rawYearParam && /^\d{4}$/.test(rawYearParam) ? Number(rawYearParam) : null;
+  const initialYear = parsedYearParam && YEARS.includes(parsedYearParam) ? String(parsedYearParam) : String(thisYear);
+  const rawQuarterParam = initialParams?.get('quarter');
+  const initialQuarterFilter = rawQuarterParam && ['1', '2', '3', '4', 'all'].includes(rawQuarterParam) ? rawQuarterParam : 'all';
+  const initialForm941Quarter = rawQuarterParam && ['1', '2', '3', '4'].includes(rawQuarterParam) ? rawQuarterParam : String(thisQuarter);
+
+  const [requirementsYear, setRequirementsYear] = useState(initialYear);
+  const [form941Year, setForm941Year] = useState(initialYear);
+  const [form941Quarter, setForm941Quarter] = useState(initialForm941Quarter);
+  const [annualYear, setAnnualYear] = useState(initialYear);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const handleDownload = async (key: string, url: string, fallbackFilename: string) => {
@@ -78,6 +86,7 @@ export default function PayrollTaxForms() {
           year={requirementsYear}
           onYearChange={setRequirementsYear}
           years={YEARS}
+          initialQuarter={initialQuarterFilter}
         />
 
         {/* 941 quarterly */}

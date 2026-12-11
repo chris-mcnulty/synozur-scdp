@@ -128,6 +128,7 @@ interface Props {
   year: string;
   onYearChange: (year: string) => void;
   years: number[];
+  initialQuarter?: string;
 }
 
 const PERIOD_OPTIONS = [
@@ -173,9 +174,9 @@ function BalanceCell({ cents }: { cents: number }) {
   return <span className="text-blue-700 dark:text-blue-400 font-semibold tabular-nums">{fmtMoney(cents)}</span>;
 }
 
-export function QuarterlyTaxRequirements({ year, onYearChange, years }: Props) {
+export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQuarter = 'all' }: Props) {
   const { toast } = useToast();
-  const [quarterFilter, setQuarterFilter] = useState<string>('all');
+  const [quarterFilter, setQuarterFilter] = useState<string>(initialQuarter);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [exporting, setExporting] = useState<'csv' | 'pdf' | null>(null);
 

@@ -26,7 +26,11 @@ import { render941Html, renderW2Csv, renderW3Csv, render1099NecCsv } from "../se
 import {
   renderTaxRequirementsCsv,
   renderTaxRequirementsHtml,
+  extractUnpaidTaxObligations,
+  getPriorCompletedQuarter,
+  getQuarterlyDueDate,
 } from "../services/payroll-tax-requirements";
+import { runPayrollTaxReminders } from "../services/payroll-tax-reminder-scheduler";
 import {
   buildEfw2File, buildFire1099NecFile,
   type Efw2Employee, type FirePayee,
@@ -1027,6 +1031,88 @@ export function registerPayrollRoutes(app: Express, deps: PayrollRouteDeps) {
         ipAddress: req.ip,
       });
       res.json({ ok: true, id: deleted.id });
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  // ---- Quarterly payroll tax due-date reminders ----
+  app.get('/api/payroll/tax-reminders/status', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const q = z.object({
+        year: z.coerce.number().int().min(2000).max(2100).optional(),
+        quarter: z.coerce.number().int().min(1).max(4).optional(),
+      }).parse(req.query);
+
+      const todayIso = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/New_York',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date());
+      const prior = getPriorCompletedQuarter(todayIso);
+      const taxYear = q.year ?? prior.taxYear;
+      const quarter = q.quarter ?? prior.quarter;
+      const dueDate = getQuarterlyDueDate(taxYear, quarter);
+
+      const [report, recipients, lastAudit] = await Promise.all([
+        payrollStorage.getTaxRequirements(tenantId, taxYear, quarter),
+        payrollStorage.listPayrollAdminRecipients(tenantId),
+        payrollStorage.getLatestTaxReminderAudit(tenantId, taxYear, quarter),
+      ]);
+      const unpaid = extractUnpaidTaxObligations(report);
+
+      res.json({
+        taxYear,
+        quarter,
+        dueDate,
+        daysUntilDue: q.year != null || q.quarter != null
+          ? Math.round((Date.parse(`${dueDate}T00:00:00Z`) - Date.parse(`${todayIso}T00:00:00Z`)) / 86_400_000)
+          : prior.daysUntilDue,
+        inReminderWindow: prior.stage !== null && taxYear === prior.taxYear && quarter === prior.quarter,
+        stage: taxYear === prior.taxYear && quarter === prior.quarter ? prior.stage : null,
+        hasUnpaidObligations: Boolean(unpaid),
+        federalUnpaidBalanceCents: unpaid?.federalUnpaidBalanceCents ?? 0,
+        stateUnpaidBalanceCents: unpaid?.stateUnpaidBalanceCents ?? 0,
+        totalUnpaidBalanceCents: unpaid?.totalUnpaidBalanceCents ?? 0,
+        unpaidAgencies: unpaid?.unpaidRows.map(r => ({
+          agencyBucket: r.agencyBucket,
+          shortName: r.shortName,
+          jurisdiction: r.jurisdiction,
+          formReference: r.formReference,
+          balanceCents: r.balanceCents,
+        })) ?? [],
+        recipientCount: recipients.length,
+        lastSentAt: lastAudit?.occurredAt ? new Date(lastAudit.occurredAt).toISOString() : null,
+        lastSentDetails: lastAudit?.details ?? null,
+      });
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  app.post('/api/payroll/tax-reminders/send', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const actorId = (req.user as any)?.id;
+      const body = z.object({
+        year: z.coerce.number().int().min(2000).max(2100).optional(),
+        quarter: z.coerce.number().int().min(1).max(4).optional(),
+        dryRun: z.boolean().optional(),
+      }).parse(req.body ?? {});
+
+      if ((body.year != null) !== (body.quarter != null)) {
+        return res.status(400).json({ message: 'Provide both year and quarter, or omit both to target the prior completed quarter.' });
+      }
+
+      const result = await runPayrollTaxReminders({
+        tenantId,
+        taxYear: body.year,
+        quarter: body.quarter,
+        force: true,
+        dryRun: Boolean(body.dryRun),
+        triggeredBy: 'manual',
+        triggeredByUserId: actorId,
+      });
+
+      res.json(result);
     } catch (e: any) { res.status(400).json({ message: e.message }); }
   });
 

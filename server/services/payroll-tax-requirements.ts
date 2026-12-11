@@ -971,3 +971,248 @@ export function renderTaxRequirementsHtml(
 </body>
 </html>`;
 }
+
+// ============================================================================
+// Quarterly Tax Filing Due-Date Reminders (Pure Helpers)
+// ============================================================================
+
+export type TaxReminderStage = '14d' | '7d' | '3d';
+
+export interface PriorQuarterTarget {
+  taxYear: number;
+  quarter: number;
+  dueDate: string; // YYYY-MM-DD (Apr 30, Jul 31, Oct 31, or Jan 31)
+  daysUntilDue: number;
+  stage: TaxReminderStage | null; // null when outside the 0..14 day reminder window
+}
+
+export interface UnpaidTaxObligationsSummary {
+  year: number;
+  quarter: number;
+  periodLabel: string;
+  unpaidRows: AgencyRequirementRow[];
+  federalUnpaidBalanceCents: number;
+  stateUnpaidBalanceCents: number;
+  totalUnpaidBalanceCents: number;
+  finalizedRunCount: number;
+}
+
+/**
+ * Standard US quarterly payroll tax filing & deposit due date:
+ * last day of the month following each quarter end
+ * (Q1 → Apr 30, Q2 → Jul 31, Q3 → Oct 31, Q4 → Jan 31 of next year).
+ */
+export function getQuarterlyDueDate(taxYear: number, quarter: number): string {
+  if (!Number.isInteger(quarter) || quarter < 1 || quarter > 4) {
+    throw new Error(`Invalid quarter: ${quarter}`);
+  }
+  switch (quarter) {
+    case 1: return `${taxYear}-04-30`;
+    case 2: return `${taxYear}-07-31`;
+    case 3: return `${taxYear}-10-31`;
+    case 4: return `${taxYear + 1}-01-31`;
+    default: throw new Error(`Invalid quarter: ${quarter}`);
+  }
+}
+
+function parseUtcDateMs(dateStr: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!match) throw new Error(`Invalid YYYY-MM-DD date: ${dateStr}`);
+  return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+}
+
+/**
+ * Map days remaining until a quarterly due date to a deduplication stage:
+ *   - 8..14 days remaining → '14d' (2-week notice)
+ *   - 4..7 days remaining  → '7d'  (1-week notice)
+ *   - 0..3 days remaining  → '3d'  (final / due-today notice)
+ *   - < 0 or > 14 days     → null  (outside scheduled reminder window)
+ */
+export function getReminderStageForDaysUntilDue(daysUntilDue: number): TaxReminderStage | null {
+  if (daysUntilDue < 0 || daysUntilDue > 14) return null;
+  if (daysUntilDue <= 3) return '3d';
+  if (daysUntilDue <= 7) return '7d';
+  return '14d';
+}
+
+/**
+ * Determine the most recently completed calendar quarter as of `asOfDate` (YYYY-MM-DD),
+ * its statutory due date, days remaining, and scheduled reminder stage.
+ */
+export function getPriorCompletedQuarter(asOfDate: string): PriorQuarterTarget {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(asOfDate.trim());
+  if (!match) throw new Error(`Invalid YYYY-MM-DD date: ${asOfDate}`);
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const currentQuarter = Math.floor((month - 1) / 3) + 1;
+  const taxYear = currentQuarter === 1 ? year - 1 : year;
+  const quarter = currentQuarter === 1 ? 4 : currentQuarter - 1;
+  const dueDate = getQuarterlyDueDate(taxYear, quarter);
+  const daysUntilDue = Math.round((parseUtcDateMs(dueDate) - parseUtcDateMs(asOfDate)) / 86_400_000);
+  return {
+    taxYear,
+    quarter,
+    dueDate,
+    daysUntilDue,
+    stage: getReminderStageForDaysUntilDue(daysUntilDue),
+  };
+}
+
+/**
+ * Given a single-quarter TaxRequirementsReport, return a summary of agencies
+ * that are still Unpaid with a positive remaining balance, or null if the
+ * tenant has no finalized payroll runs in that quarter or nothing left unpaid.
+ */
+export function extractUnpaidTaxObligations(
+  report: TaxRequirementsReport,
+): UnpaidTaxObligationsSummary | null {
+  if (report.quarter == null) {
+    throw new Error('extractUnpaidTaxObligations requires a single-quarter report');
+  }
+  if (report.payDateRows.length === 0) return null;
+
+  const unpaidRows = report.agencyRows.filter(
+    r => r.quarter === report.quarter && r.status === 'unpaid' && r.balanceCents > 0,
+  );
+  if (unpaidRows.length === 0) return null;
+
+  let federalUnpaidBalanceCents = 0;
+  let stateUnpaidBalanceCents = 0;
+  for (const row of unpaidRows) {
+    if (row.jurisdiction === 'federal') {
+      federalUnpaidBalanceCents += row.balanceCents;
+    } else {
+      stateUnpaidBalanceCents += row.balanceCents;
+    }
+  }
+
+  return {
+    year: report.year,
+    quarter: report.quarter,
+    periodLabel: report.periodLabel,
+    unpaidRows,
+    federalUnpaidBalanceCents,
+    stateUnpaidBalanceCents,
+    totalUnpaidBalanceCents: federalUnpaidBalanceCents + stateUnpaidBalanceCents,
+    finalizedRunCount: report.payDateRows.length,
+  };
+}
+
+function formatDueDateHuman(dateStr: string): string {
+  const ms = parseUtcDateMs(dateStr);
+  return new Date(ms).toLocaleDateString('en-US', {
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+/**
+ * Render subject, HTML body, and plain-text summary for a quarterly payroll
+ * tax due-date reminder email sent to payroll admins.
+ */
+export function renderTaxDueReminderEmail(params: {
+  tenantName: string;
+  recipientName: string;
+  summary: UnpaidTaxObligationsSummary;
+  dueDate: string;
+  daysUntilDue: number;
+  taxFormsUrl: string;
+}): { subject: string; html: string; textSummary: string } {
+  const { tenantName, recipientName, summary, dueDate, daysUntilDue, taxFormsUrl } = params;
+  const dueDateLabel = formatDueDateHuman(dueDate);
+  const periodShort = `${summary.year} Q${summary.quarter}`;
+
+  let urgencyBanner: string;
+  let subject: string;
+  let accentColor = '#d97706'; // amber-600
+  if (daysUntilDue < 0) {
+    const overdueDays = Math.abs(daysUntilDue);
+    urgencyBanner = `Past due by ${overdueDays} day${overdueDays === 1 ? '' : 's'} (due ${dueDateLabel})`;
+    subject = `Past-Due Payroll Tax Reminder: ${periodShort} Unpaid Balances (Due ${dueDateLabel}) — ${tenantName}`;
+    accentColor = '#dc2626'; // red-600
+  } else if (daysUntilDue === 0) {
+    urgencyBanner = `Due today (${dueDateLabel})`;
+    subject = `Action Required Today: ${periodShort} Payroll Tax Filing Due (${dueDateLabel}) — ${tenantName}`;
+    accentColor = '#dc2626';
+  } else if (daysUntilDue <= 3) {
+    urgencyBanner = `Due in ${daysUntilDue} day${daysUntilDue === 1 ? '' : 's'} (${dueDateLabel})`;
+    subject = `Final Payroll Tax Reminder: ${periodShort} Unpaid Balances Due in ${daysUntilDue} Day${daysUntilDue === 1 ? '' : 's'} — ${tenantName}`;
+    accentColor = '#dc2626';
+  } else {
+    urgencyBanner = `Due in ${daysUntilDue} days (${dueDateLabel})`;
+    subject = `Payroll Tax Reminder: ${periodShort} Unpaid Balances Due ${dueDateLabel} — ${tenantName}`;
+  }
+
+  const agencyRowsHtml = summary.unpaidRows
+    .map(r => `
+      <tr>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">
+          <strong>${htmlEsc(r.shortName)}</strong>
+          <div style="font-size:12px;color:#6b7280;">${htmlEsc(r.formReference)}</div>
+        </td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;">${r.jurisdiction === 'federal' ? 'Federal' : 'State'}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:right;font-variant-numeric:tabular-nums;">${usdFmt(r.totalReservedCents)}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:right;font-variant-numeric:tabular-nums;">${usdFmt(r.amountPaidCents)}</td>
+        <td style="padding:8px 10px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:600;color:#b45309;font-variant-numeric:tabular-nums;">${usdFmt(r.balanceCents)}</td>
+      </tr>
+    `)
+    .join('');
+
+  const textSummary =
+    `${periodShort} payroll taxes due ${dueDateLabel}: ` +
+    `Federal remaining ${usdFmt(summary.federalUnpaidBalanceCents)}, ` +
+    `State remaining ${usdFmt(summary.stateUnpaidBalanceCents)} ` +
+    `(Total ${usdFmt(summary.totalUnpaidBalanceCents)} across ${summary.unpaidRows.length} unpaid agency obligation${summary.unpaidRows.length === 1 ? '' : 's'}).`;
+
+  const html = `<!DOCTYPE html>
+<html>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;line-height:1.55;color:#111827;max-width:640px;margin:0 auto;padding:24px;">
+  <h2 style="color:${accentColor};margin:0 0 8px;">Quarterly Payroll Tax Due-Date Reminder</h2>
+  <p style="margin:0 0 16px;color:#4b5563;font-size:14px;">
+    <strong>${htmlEsc(tenantName)}</strong> &middot; ${htmlEsc(summary.periodLabel)} &middot; <strong style="color:${accentColor};">${htmlEsc(urgencyBanner)}</strong>
+  </p>
+
+  <p>Hi ${htmlEsc(recipientName)},</p>
+  <p>
+    You have finalized payroll runs for <strong>${htmlEsc(summary.periodLabel)}</strong> with quarterly agency tax obligations still marked <strong>Unpaid</strong>.
+    Please confirm deposits and filings with your accountant before <strong>${htmlEsc(dueDateLabel)}</strong> to avoid late penalties, then record confirmation references in Constellation.
+  </p>
+
+  <div style="background:#fffbeb;border-left:4px solid ${accentColor};padding:14px 16px;margin:18px 0;border-radius:4px;">
+    <div style="margin-bottom:4px;"><strong>Federal Remaining Balance (IRS 941 / FUTA):</strong> ${usdFmt(summary.federalUnpaidBalanceCents)}</div>
+    <div style="margin-bottom:4px;"><strong>State Remaining Balance (WA ESD / State):</strong> ${usdFmt(summary.stateUnpaidBalanceCents)}</div>
+    <div style="padding-top:6px;margin-top:6px;border-top:1px solid #fde68a;"><strong>Total Unpaid Balance:</strong> ${usdFmt(summary.totalUnpaidBalanceCents)}</div>
+  </div>
+
+  <table style="width:100%;border-collapse:collapse;font-size:13px;margin:16px 0;">
+    <thead>
+      <tr style="background:#f3f4f6;text-align:left;">
+        <th style="padding:8px 10px;border-bottom:2px solid #d1d5db;">Agency</th>
+        <th style="padding:8px 10px;border-bottom:2px solid #d1d5db;">Jurisdiction</th>
+        <th style="padding:8px 10px;border-bottom:2px solid #d1d5db;text-align:right;">Reserved</th>
+        <th style="padding:8px 10px;border-bottom:2px solid #d1d5db;text-align:right;">Paid</th>
+        <th style="padding:8px 10px;border-bottom:2px solid #d1d5db;text-align:right;">Remaining</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${agencyRowsHtml}
+    </tbody>
+  </table>
+
+  <p style="margin:22px 0;">
+    <a href="${htmlEsc(taxFormsUrl)}" style="display:inline-block;background-color:#7C3AED;color:#ffffff;padding:12px 22px;text-decoration:none;border-radius:6px;font-weight:600;">
+      Open Tax Forms &amp; Remittances
+    </a>
+  </p>
+
+  <p style="color:#6b7280;font-size:12px;margin-top:24px;">
+    Once an agency payment is marked Paid or Verified on the Tax Forms page, it will automatically be excluded from future reminders for ${htmlEsc(periodShort)}.
+  </p>
+  <p style="margin-top:16px;">Thank you,<br>Constellation Payroll</p>
+</body>
+</html>`;
+
+  return { subject, html, textSummary };
+}

@@ -393,6 +393,18 @@ async function setupAdditionalServices(app: Express, server: Server, envValid: b
         log(`⚠️ Failed to import weekly digest scheduler: ${importError.message}`);
       });
 
+      // Start the quarterly payroll tax due-date reminder scheduler
+      log('🔄 Starting payroll tax reminder scheduler...');
+      import('./services/payroll-tax-reminder-scheduler.js').then(({ startPayrollTaxReminderScheduler }) => {
+        startPayrollTaxReminderScheduler().then(() => {
+          log('✅ Payroll tax reminder scheduler started');
+        }).catch((schedulerError: any) => {
+          log(`⚠️ Payroll tax reminder scheduler failed to start: ${schedulerError.message}`);
+        });
+      }).catch((importError: any) => {
+        log(`⚠️ Failed to import payroll tax reminder scheduler: ${importError.message}`);
+      });
+
       // Start the background job worker
       log('🔄 Starting background job worker...');
       import('./services/job-worker.js').then(({ startJobWorker }) => {
