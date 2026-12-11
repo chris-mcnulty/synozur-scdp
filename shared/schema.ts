@@ -5800,20 +5800,21 @@ export type PayrollAuditLog = typeof payrollAuditLog.$inferSelect;
 export const payrollTaxAgencyBucketEnum = z.enum(['irs-941', 'irs-futa', 'wa-esd', 'state-other']);
 export type PayrollTaxAgencyBucket = z.infer<typeof payrollTaxAgencyBucketEnum>;
 
-export const payrollTaxRemittanceStatusEnum = z.enum(['unpaid', 'paid', 'verified']);
+export const payrollTaxRemittanceStatusEnum = z.enum(['unpaid', 'partially_paid', 'paid', 'verified']);
 export type PayrollTaxRemittanceStatus = z.infer<typeof payrollTaxRemittanceStatusEnum>;
 
 // Quarterly payroll tax payment confirmations per agency bucket.
 // Lets admins track whether reserved Federal (IRS 941, FUTA) and State
 // (WA ESD, other state agencies) payroll taxes have been remitted and
-// verified against accountant/bank receipts.
+// verified against accountant/bank receipts. Individual deposits are
+// recorded in payroll_tax_remittance_deposits and rolled up here.
 export const payrollTaxRemittances = pgTable("payroll_tax_remittances", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   tenantId: varchar("tenant_id").notNull().references(() => tenants.id, { onDelete: 'cascade' }),
   taxYear: integer("tax_year").notNull(),
   quarter: integer("quarter").notNull(), // 1..4
   agencyBucket: varchar("agency_bucket", { length: 32 }).notNull(), // irs-941 | irs-futa | wa-esd | state-other
-  status: varchar("status", { length: 16 }).notNull().default('unpaid'), // unpaid | paid | verified
+  status: varchar("status", { length: 16 }).notNull().default('unpaid'), // unpaid | partially_paid | paid | verified
   amountPaidCents: integer("amount_paid_cents").notNull().default(0),
   paymentDate: date("payment_date"),
   confirmationReference: varchar("confirmation_reference", { length: 128 }),
@@ -5834,6 +5835,30 @@ export const insertPayrollTaxRemittanceSchema = createInsertSchema(payrollTaxRem
 });
 export type InsertPayrollTaxRemittance = z.infer<typeof insertPayrollTaxRemittanceSchema>;
 export type PayrollTaxRemittance = typeof payrollTaxRemittances.$inferSelect;
+
+// Individual tax deposit entries (e.g. monthly or semi-weekly EFTPS payments)
+// belonging to a quarterly agency remittance bucket.
+export const payrollTaxRemittanceDeposits = pgTable("payroll_tax_remittance_deposits", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  tenantId: varchar("tenant_id").notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  remittanceId: varchar("remittance_id").notNull().references(() => payrollTaxRemittances.id, { onDelete: 'cascade' }),
+  amountCents: integer("amount_cents").notNull(),
+  paymentDate: date("payment_date").notNull(),
+  confirmationReference: varchar("confirmation_reference", { length: 128 }),
+  notes: text("notes"),
+  recordedBy: varchar("recorded_by").references(() => users.id),
+  createdAt: timestamp("created_at").notNull().default(sql`now()`),
+  updatedAt: timestamp("updated_at").notNull().default(sql`now()`),
+}, (t) => ({
+  remitIdx: index("idx_payroll_tax_dep_remit").on(t.remittanceId),
+  tenantRemitIdx: index("idx_payroll_tax_dep_tenant_remit").on(t.tenantId, t.remittanceId),
+}));
+
+export const insertPayrollTaxRemittanceDepositSchema = createInsertSchema(payrollTaxRemittanceDeposits).omit({
+  id: true, createdAt: true, updatedAt: true,
+});
+export type InsertPayrollTaxRemittanceDeposit = z.infer<typeof insertPayrollTaxRemittanceDepositSchema>;
+export type PayrollTaxRemittanceDeposit = typeof payrollTaxRemittanceDeposits.$inferSelect;
 
 // -------------------------------------------------------------------------
 // Quarterly profit distribution (owners + FTE bonus pool).

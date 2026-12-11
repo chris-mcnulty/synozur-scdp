@@ -24,6 +24,7 @@ import { buildNachaFile, type NachaEntry } from "../services/nacha";
 import { encryptString, decryptString, maskLast4 } from "../services/crypto";
 import { render941Html, renderW2Csv, renderW3Csv, render1099NecCsv } from "../services/tax-forms";
 import {
+  deriveRemittanceStatus,
   renderTaxRequirementsCsv,
   renderTaxRequirementsHtml,
   extractUnpaidTaxObligations,
@@ -797,19 +798,32 @@ export function registerPayrollRoutes(app: Express, deps: PayrollRouteDeps) {
       const lastDay = new Date(Date.UTC(q.year, endMonth, 0)).getUTCDate();
       const startDate = `${q.year}-${String(startMonth).padStart(2, '0')}-01`;
       const endDate = `${q.year}-${String(endMonth).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
-      const [totals, scheduleB, remittance, achOrig] = await Promise.all([
+      const [totals, scheduleB, remittanceBundle, achOrig] = await Promise.all([
         payrollStorage.taxTotals(tenantId, startDate, endDate),
         payrollStorage.scheduleBLiabilities(tenantId, startDate, endDate),
-        payrollStorage.getTaxRemittance(tenantId, q.year, q.quarter, 'irs-941'),
+        payrollStorage.getTaxRemittanceWithDeposits(tenantId, q.year, q.quarter, 'irs-941'),
         payrollStorage.getAchOriginator(tenantId),
       ]);
+      const { remittance, deposits, totalDepositedCents } = remittanceBundle;
       const additionalMedicareTaxCents = totals.w2Employees.reduce(
         (s: number, e: any) => s + (e.additionalMedicareTaxCents ?? 0),
         0,
       );
+      const ssTaxTotal = Math.round(totals.totals.ssWagesCents * 0.124);
+      const medicareTaxTotal = Math.round(totals.totals.medicareWagesCents * 0.029);
+      const total941TaxesCents =
+        totals.totals.fedIncomeTaxWithheldCents + ssTaxTotal + medicareTaxTotal + additionalMedicareTaxCents;
       const hasLoggedPayment = Boolean(
-        remittance && (remittance.status === 'paid' || remittance.status === 'verified' || remittance.amountPaidCents > 0),
+        deposits.length > 0 ||
+        (remittance && (remittance.status === 'paid' || remittance.status === 'partially_paid' || remittance.status === 'verified' || totalDepositedCents > 0)),
       );
+      const derivedStatus = hasLoggedPayment
+        ? deriveRemittanceStatus({
+            totalReservedCents: total941TaxesCents,
+            amountPaidCents: totalDepositedCents,
+            storedStatus: (remittance?.status as any) ?? null,
+          })
+        : null;
       const html = render941Html({
         tenantName: achOrig?.companyName || (req.user as any)?.tenantName || 'Employer',
         ein: (req.query.ein as string) || achOrig?.companyId || undefined,
@@ -818,9 +832,17 @@ export function registerPayrollRoutes(app: Express, deps: PayrollRouteDeps) {
         w2EmployeeCount: totals.w2Employees.length,
         additionalMedicareTaxCents,
         scheduleB,
-        recordedDepositsCents: hasLoggedPayment ? remittance!.amountPaidCents : null,
-        remittanceStatus: hasLoggedPayment ? (remittance!.status as any) : null,
-        confirmationReference: hasLoggedPayment ? remittance!.confirmationReference : null,
+        recordedDepositsCents: hasLoggedPayment ? totalDepositedCents : null,
+        remittanceStatus: derivedStatus,
+        confirmationReference: hasLoggedPayment
+          ? (deposits.length === 1 ? deposits[0].confirmationReference : remittance?.confirmationReference ?? null)
+          : null,
+        deposits: deposits.map(d => ({
+          paymentDate: d.paymentDate,
+          amountCents: d.amountCents,
+          confirmationReference: d.confirmationReference,
+          notes: d.notes,
+        })),
       });
       if (q.format === 'pdf') {
         const pdf = await htmlToPdf(html, {
@@ -988,6 +1010,104 @@ export function registerPayrollRoutes(app: Express, deps: PayrollRouteDeps) {
         ipAddress: req.ip,
       });
       res.json(row);
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  const depositCreateBody = z.object({
+    taxYear: z.coerce.number().int().min(2000).max(2100),
+    quarter: z.coerce.number().int().min(1).max(4),
+    agencyBucket: payrollTaxAgencyBucketEnum,
+    amountCents: z.coerce.number().int().min(1, 'Deposit amount must be greater than $0.00'),
+    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Payment date must be YYYY-MM-DD'),
+    confirmationReference: z.string().max(128).nullable().optional(),
+    notes: z.string().max(2000).nullable().optional(),
+  });
+
+  const depositPatchBody = z.object({
+    amountCents: z.coerce.number().int().min(1, 'Deposit amount must be greater than $0.00').optional(),
+    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Payment date must be YYYY-MM-DD').optional(),
+    confirmationReference: z.string().max(128).nullable().optional(),
+    notes: z.string().max(2000).nullable().optional(),
+  });
+
+  app.post('/api/payroll/tax-remittances/deposits', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const actorId = (req.user as any)?.id;
+      const body = depositCreateBody.parse(req.body);
+      const result = await payrollStorage.addTaxRemittanceDeposit(tenantId, body, actorId);
+      await payrollStorage.appendAudit({
+        tenantId,
+        actorUserId: actorId,
+        action: 'tax_remittance_deposit.create',
+        entityType: 'payroll_tax_remittance_deposit',
+        entityId: result.deposit.id,
+        details: {
+          remittanceId: result.remittance.id,
+          taxYear: result.remittance.taxYear,
+          quarter: result.remittance.quarter,
+          agencyBucket: result.remittance.agencyBucket,
+          amountCents: result.deposit.amountCents,
+          paymentDate: result.deposit.paymentDate,
+          confirmationReference: result.deposit.confirmationReference,
+          cumulativePaidCents: result.remittance.amountPaidCents,
+          status: result.remittance.status,
+        },
+        ipAddress: req.ip,
+      });
+      res.status(201).json(result);
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  app.patch('/api/payroll/tax-remittances/deposits/:depositId', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const actorId = (req.user as any)?.id;
+      const body = depositPatchBody.parse(req.body);
+      const result = await payrollStorage.updateTaxRemittanceDeposit(tenantId, req.params.depositId, body, actorId);
+      if (!result) return res.status(404).json({ message: 'Tax deposit not found' });
+      await payrollStorage.appendAudit({
+        tenantId,
+        actorUserId: actorId,
+        action: 'tax_remittance_deposit.update',
+        entityType: 'payroll_tax_remittance_deposit',
+        entityId: result.deposit.id,
+        details: {
+          remittanceId: result.remittance.id,
+          ...body,
+          cumulativePaidCents: result.remittance.amountPaidCents,
+          status: result.remittance.status,
+        },
+        ipAddress: req.ip,
+      });
+      res.json(result);
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  app.delete('/api/payroll/tax-remittances/deposits/:depositId', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const actorId = (req.user as any)?.id;
+      const result = await payrollStorage.deleteTaxRemittanceDeposit(tenantId, req.params.depositId, actorId);
+      if (!result) return res.status(404).json({ message: 'Tax deposit not found' });
+      await payrollStorage.appendAudit({
+        tenantId,
+        actorUserId: actorId,
+        action: 'tax_remittance_deposit.delete',
+        entityType: 'payroll_tax_remittance_deposit',
+        entityId: result.deleted.id,
+        details: {
+          remittanceId: result.remittance.id,
+          taxYear: result.remittance.taxYear,
+          quarter: result.remittance.quarter,
+          agencyBucket: result.remittance.agencyBucket,
+          deletedAmountCents: result.deleted.amountCents,
+          cumulativePaidCents: result.remittance.amountPaidCents,
+          status: result.remittance.status,
+        },
+        ipAddress: req.ip,
+      });
+      res.json({ ok: true, id: result.deleted.id, remittance: result.remittance, deposits: result.deposits });
     } catch (e: any) { res.status(400).json({ message: e.message }); }
   });
 

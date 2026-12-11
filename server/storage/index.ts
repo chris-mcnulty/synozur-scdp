@@ -96,7 +96,7 @@ import {
   type PayrollAuditLog, type InsertPayrollAuditLog,
   type PayrollPtoBalance,
   type PayrollAchOriginator, type InsertPayrollAchOriginator,
-  type PayrollTaxRemittance, type PayrollTaxAgencyBucket, type PayrollTaxRemittanceStatus,
+  type PayrollTaxRemittance, type PayrollTaxRemittanceDeposit, type PayrollTaxAgencyBucket, type PayrollTaxRemittanceStatus,
   type PayrollReimbursementLine,
   type EntityOwner, type InsertEntityOwner,
   type DistributionPolicy, type InsertDistributionPolicy,
@@ -1332,8 +1332,14 @@ export interface IStorage {
   scheduleBLiabilities(tenantId: string, startDate: string, endDate: string): Promise<Array<{ date: string; liabilityCents: number }>>;
   taxTotals(tenantId: string, startDate: string, endDate: string): Promise<any>;
   listTaxRemittances(tenantId: string, taxYear: number, quarter?: number): Promise<PayrollTaxRemittance[]>;
+  listTaxRemittanceDeposits(tenantId: string, taxYear: number, quarter?: number): Promise<PayrollTaxRemittanceDeposit[]>;
+  listDepositsForRemittance(tenantId: string, remittanceId: string): Promise<PayrollTaxRemittanceDeposit[]>;
   getTaxRemittance(tenantId: string, taxYear: number, quarter: number, agencyBucket: PayrollTaxAgencyBucket): Promise<PayrollTaxRemittance | undefined>;
+  getTaxRemittanceWithDeposits(tenantId: string, taxYear: number, quarter: number, agencyBucket: PayrollTaxAgencyBucket): Promise<{ remittance: PayrollTaxRemittance | null; deposits: PayrollTaxRemittanceDeposit[]; totalDepositedCents: number }>;
   getTaxRemittanceById(tenantId: string, id: string): Promise<PayrollTaxRemittance | undefined>;
+  addTaxRemittanceDeposit(tenantId: string, data: { taxYear: number; quarter: number; agencyBucket: PayrollTaxAgencyBucket; amountCents: number; paymentDate: string; confirmationReference?: string | null; notes?: string | null }, actorUserId: string): Promise<{ deposit: PayrollTaxRemittanceDeposit; remittance: PayrollTaxRemittance; deposits: PayrollTaxRemittanceDeposit[] }>;
+  updateTaxRemittanceDeposit(tenantId: string, depositId: string, data: Partial<{ amountCents: number; paymentDate: string; confirmationReference: string | null; notes: string | null }>, actorUserId: string): Promise<{ deposit: PayrollTaxRemittanceDeposit; remittance: PayrollTaxRemittance; deposits: PayrollTaxRemittanceDeposit[] } | undefined>;
+  deleteTaxRemittanceDeposit(tenantId: string, depositId: string, actorUserId: string): Promise<{ deleted: PayrollTaxRemittanceDeposit; remittance: PayrollTaxRemittance; deposits: PayrollTaxRemittanceDeposit[] } | undefined>;
   upsertTaxRemittance(tenantId: string, data: { taxYear: number; quarter: number; agencyBucket: PayrollTaxAgencyBucket; status: PayrollTaxRemittanceStatus; amountPaidCents: number; paymentDate?: string | null; confirmationReference?: string | null; notes?: string | null }, actorUserId: string): Promise<PayrollTaxRemittance>;
   updateTaxRemittance(tenantId: string, id: string, data: Partial<{ status: PayrollTaxRemittanceStatus; amountPaidCents: number; paymentDate: string | null; confirmationReference: string | null; notes: string | null }>, actorUserId: string): Promise<PayrollTaxRemittance | undefined>;
   deleteTaxRemittance(tenantId: string, id: string): Promise<PayrollTaxRemittance | undefined>;

@@ -90,6 +90,13 @@ export interface ScheduleBDay {
   liabilityCents: number;
 }
 
+export interface Form941DepositEntry {
+  paymentDate: string;
+  amountCents: number;
+  confirmationReference?: string | null;
+  notes?: string | null;
+}
+
 /**
  * Render the 941 quarterly return as a printable HTML page. Layout
  * follows the form's logical sections but doesn't try to match the IRS
@@ -105,8 +112,9 @@ export function render941Html(opts: {
   additionalMedicareTaxCents?: number;
   scheduleB?: ScheduleBDay[];
   recordedDepositsCents?: number | null;
-  remittanceStatus?: 'unpaid' | 'paid' | 'verified' | null;
+  remittanceStatus?: 'unpaid' | 'partially_paid' | 'paid' | 'verified' | null;
   confirmationReference?: string | null;
+  deposits?: Form941DepositEntry[];
 }): string {
   const { tenantName, ein, quarter, year, totals, w2EmployeeCount, scheduleB } = opts;
   // Form 941 line items (simplified mapping):
@@ -118,18 +126,34 @@ export function render941Html(opts: {
   //   6  Total taxes before adjust.  = 3 + 5a + 5c + 5d
   //   10 Total taxes after adjust.   = line 6 (no adjustments modeled)
   //   12 Total taxes after credits   = line 10
-  //   13 Total deposits              = recorded quarterly Federal 941 deposits when logged,
+  //   13 Total deposits              = sum of recorded quarterly Federal 941 deposits when logged,
   //                                    otherwise falls back to assumed full payment
   const ssTaxTotal = Math.round(totals.ssWagesCents * 0.124);
   const medicareTaxTotal = Math.round(totals.medicareWagesCents * 0.029);
   const additionalMedicareTax = opts.additionalMedicareTaxCents ?? 0;
   const totalTaxes = totals.fedIncomeTaxWithheldCents + ssTaxTotal + medicareTaxTotal + additionalMedicareTax;
-  const hasRecordedDeposits = opts.recordedDepositsCents !== undefined && opts.recordedDepositsCents !== null;
-  const depositsCents = hasRecordedDeposits ? opts.recordedDepositsCents! : totalTaxes;
+  const depositEntries = Array.isArray(opts.deposits) ? opts.deposits : [];
+  const summedDepositsCents = depositEntries.length > 0
+    ? depositEntries.reduce((s, d) => s + d.amountCents, 0)
+    : null;
+  const effectiveRecordedCents = summedDepositsCents !== null
+    ? summedDepositsCents
+    : (opts.recordedDepositsCents !== undefined && opts.recordedDepositsCents !== null
+        ? opts.recordedDepositsCents
+        : null);
+  const hasRecordedDeposits = effectiveRecordedCents !== null;
+  const depositsCents = hasRecordedDeposits ? effectiveRecordedCents! : totalTaxes;
   const balanceDueCents = Math.max(0, totalTaxes - depositsCents);
   const overpaymentCents = Math.max(0, depositsCents - totalTaxes);
+  const statusSuffix = opts.remittanceStatus === 'verified'
+    ? ' — verified'
+    : opts.remittanceStatus === 'partially_paid'
+      ? ' — partially paid'
+      : '';
   const depositNote = hasRecordedDeposits
-    ? `recorded${opts.remittanceStatus === 'verified' ? ' — verified' : ''}${opts.confirmationReference ? `, ref ${htmlEsc(opts.confirmationReference)}` : ''}`
+    ? depositEntries.length > 1
+      ? `recorded, ${depositEntries.length} deposits${statusSuffix}`
+      : `recorded${statusSuffix}${opts.confirmationReference ? `, ref ${htmlEsc(opts.confirmationReference)}` : ''}`
     : 'assumed — no payment logged';
 
   const safeTenant = htmlEsc(tenantName);
@@ -169,6 +193,15 @@ export function render941Html(opts: {
     ${hasRecordedDeposits && balanceDueCents > 0 ? `<tr class="totals"><td>14</td><td>Balance due</td><td class="num">$${usd(balanceDueCents)}</td></tr>` : ''}
     ${hasRecordedDeposits && overpaymentCents > 0 ? `<tr class="totals"><td>15</td><td>Overpayment</td><td class="num">$${usd(overpaymentCents)}</td></tr>` : ''}
   </table>
+
+  ${depositEntries.length > 0 ? `
+  <h2 style="font-size:13pt;margin-top:24px">Recorded Federal 941 Deposits</h2>
+  <table class="schb">
+    <tr><th>Deposit date</th><th>EFTPS / Agency ref</th><th>Notes</th><th class="num">Amount</th></tr>
+    ${depositEntries.map(d => `<tr><td>${htmlEsc(d.paymentDate)}</td><td>${d.confirmationReference ? htmlEsc(d.confirmationReference) : '—'}</td><td>${d.notes ? htmlEsc(d.notes) : ''}</td><td class="num">$${usd(d.amountCents)}</td></tr>`).join('')}
+    <tr class="totals"><td colspan="3">Total recorded deposits (${depositEntries.length})</td><td class="num">$${usd(depositsCents)}</td></tr>
+  </table>
+  ` : ''}
 
   ${scheduleB && scheduleB.length > 0 ? `
   <h2 style="font-size:13pt;margin-top:24px">Schedule B — Daily Tax Liability</h2>

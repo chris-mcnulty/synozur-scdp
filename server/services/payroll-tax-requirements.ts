@@ -11,6 +11,7 @@
 import type {
   PayrollTaxAgencyBucket,
   PayrollTaxRemittance,
+  PayrollTaxRemittanceDeposit,
   PayrollTaxRemittanceStatus,
 } from "@shared/schema";
 
@@ -91,6 +92,18 @@ export interface TaxLineDetail {
   totalCents: number;
 }
 
+export interface TaxRemittanceDepositSummary {
+  id: string;
+  remittanceId: string;
+  amountCents: number;
+  paymentDate: string;
+  confirmationReference: string | null;
+  notes: string | null;
+  recordedBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface TaxRemittanceSummary {
   id: string;
   taxYear: number;
@@ -120,6 +133,7 @@ export interface AgencyRequirementRow {
   employerCents: number;
   totalReservedCents: number;
   remittance: TaxRemittanceSummary | null;
+  deposits: TaxRemittanceDepositSummary[];
   status: PayrollTaxRemittanceStatus;
   amountPaidCents: number;
   balanceCents: number; // totalReservedCents - amountPaidCents
@@ -171,6 +185,7 @@ export interface TaxRequirementsReport {
     remittanceCounts: {
       total: number;
       unpaid: number;
+      partiallyPaid: number;
       paid: number;
       verified: number;
     };
@@ -321,6 +336,40 @@ function summarizeRows(rows: AgencyRequirementRow[]) {
   return { federal, state, combined };
 }
 
+/**
+ * Canonical status derivation for a quarterly agency remittance bucket.
+ * - No deposits / $0 paid -> 'unpaid'
+ * - Positive deposits below reserved liability -> 'partially_paid'
+ * - Cumulative deposits >= reserved liability (or $0 reserved with positive deposit):
+ *   stays 'verified' if explicitly verified, otherwise 'paid'.
+ */
+export function deriveRemittanceStatus(params: {
+  totalReservedCents: number;
+  amountPaidCents: number;
+  storedStatus?: PayrollTaxRemittanceStatus | null;
+}): PayrollTaxRemittanceStatus {
+  const { totalReservedCents, amountPaidCents, storedStatus } = params;
+  if (amountPaidCents <= 0) return 'unpaid';
+  if (totalReservedCents > 0 && amountPaidCents < totalReservedCents) {
+    return 'partially_paid';
+  }
+  return storedStatus === 'verified' ? 'verified' : 'paid';
+}
+
+function toDepositSummary(d: PayrollTaxRemittanceDeposit): TaxRemittanceDepositSummary {
+  return {
+    id: d.id,
+    remittanceId: d.remittanceId,
+    amountCents: d.amountCents,
+    paymentDate: d.paymentDate,
+    confirmationReference: d.confirmationReference ?? null,
+    notes: d.notes ?? null,
+    recordedBy: d.recordedBy ?? null,
+    createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : new Date().toISOString(),
+    updatedAt: d.updatedAt ? new Date(d.updatedAt).toISOString() : new Date().toISOString(),
+  };
+}
+
 function toRemittanceSummary(r: PayrollTaxRemittance): TaxRemittanceSummary {
   return {
     id: r.id,
@@ -341,16 +390,34 @@ function toRemittanceSummary(r: PayrollTaxRemittance): TaxRemittanceSummary {
 
 /**
  * Aggregate finalized run items for a calendar year together with recorded
- * tax remittances into a quarterly or full-year reconciliation report.
+ * tax remittances (and their individual deposit entries) into a quarterly or
+ * full-year reconciliation report.
  */
 export function buildTaxRequirementsReport(params: {
   year: number;
   quarter: number | null;
   runItems: RawFinalizedRunItem[];
   remittances: PayrollTaxRemittance[];
+  deposits?: PayrollTaxRemittanceDeposit[];
 }): TaxRequirementsReport {
-  const { year, quarter, runItems, remittances } = params;
+  const { year, quarter, runItems, remittances, deposits = [] } = params;
   const { startDate, endDate, periodLabel } = quarterDateWindow(year, quarter);
+
+  // Group deposits by remittanceId, sorted chronologically
+  const depositsByRemitId = new Map<string, TaxRemittanceDepositSummary[]>();
+  for (const d of deposits) {
+    const summary = toDepositSummary(d);
+    const list = depositsByRemitId.get(d.remittanceId) ?? [];
+    list.push(summary);
+    depositsByRemitId.set(d.remittanceId, list);
+  }
+  for (const list of Array.from(depositsByRemitId.values())) {
+    list.sort((a, b) =>
+      a.paymentDate.localeCompare(b.paymentDate) ||
+      a.createdAt.localeCompare(b.createdAt) ||
+      a.id.localeCompare(b.id),
+    );
+  }
 
   // Map remittances by "Q:<bucket>"
   const remitMap = new Map<string, TaxRemittanceSummary>();
@@ -466,9 +533,26 @@ export function buildTaxRequirementsReport(params: {
     .map(acc => {
       const meta = TAX_AGENCY_META[acc.bucket] ?? TAX_AGENCY_META['state-other'];
       const totalReservedCents = acc.employeeCents + acc.employerCents;
-      const remittance = remitMap.get(`${acc.quarter}:${acc.bucket}`) ?? null;
-      const status: PayrollTaxRemittanceStatus = remittance?.status ?? 'unpaid';
-      const amountPaidCents = remittance?.amountPaidCents ?? 0;
+      const rawRemittance = remitMap.get(`${acc.quarter}:${acc.bucket}`) ?? null;
+      const rowDeposits = rawRemittance ? (depositsByRemitId.get(rawRemittance.id) ?? []) : [];
+      const amountPaidCents = rowDeposits.length > 0
+        ? rowDeposits.reduce((sum, d) => sum + d.amountCents, 0)
+        : (rawRemittance?.amountPaidCents ?? 0);
+      const status = deriveRemittanceStatus({
+        totalReservedCents,
+        amountPaidCents,
+        storedStatus: rawRemittance?.status ?? null,
+      });
+      const latestDeposit = rowDeposits.length > 0 ? rowDeposits[rowDeposits.length - 1] : null;
+      const remittance: TaxRemittanceSummary | null = rawRemittance
+        ? {
+            ...rawRemittance,
+            status,
+            amountPaidCents,
+            paymentDate: latestDeposit?.paymentDate ?? rawRemittance.paymentDate,
+            confirmationReference: latestDeposit?.confirmationReference ?? rawRemittance.confirmationReference,
+          }
+        : null;
       const balanceCents = totalReservedCents - amountPaidCents;
       const lines: TaxLineDetail[] = Array.from(acc.lines.entries())
         .map(([label, v]) => ({
@@ -493,6 +577,7 @@ export function buildTaxRequirementsReport(params: {
         employerCents: acc.employerCents,
         totalReservedCents,
         remittance,
+        deposits: rowDeposits,
         status,
         amountPaidCents,
         balanceCents,
@@ -548,6 +633,7 @@ export function buildTaxRequirementsReport(params: {
   const remittanceCounts = {
     total: allYtdRows.length,
     unpaid: allYtdRows.filter(r => r.status === 'unpaid').length,
+    partiallyPaid: allYtdRows.filter(r => r.status === 'partially_paid').length,
     paid: allYtdRows.filter(r => r.status === 'paid').length,
     verified: allYtdRows.filter(r => r.status === 'verified').length,
   };
@@ -599,7 +685,13 @@ const htmlEsc = (v: any) => {
 };
 
 const statusLabel = (s: PayrollTaxRemittanceStatus) =>
-  s === 'verified' ? 'Verified' : s === 'paid' ? 'Paid' : 'Unpaid';
+  s === 'verified'
+    ? 'Verified'
+    : s === 'paid'
+      ? 'Paid'
+      : s === 'partially_paid'
+        ? 'Partially Paid'
+        : 'Unpaid';
 
 /**
  * Render the quarterly or full-year Federal & State tax requirements as a
@@ -666,6 +758,12 @@ export function renderTaxRequirementsCsv(
   ].map(csvText).join(','));
 
   for (const r of report.agencyRows) {
+    const refs = r.deposits.length > 0
+      ? r.deposits.map(d => d.confirmationReference).filter(Boolean).join('; ')
+      : (r.remittance?.confirmationReference ?? '');
+    const dateLabel = r.deposits.length > 1
+      ? `${r.deposits.length} deposits (latest ${r.deposits[r.deposits.length - 1].paymentDate})`
+      : (r.deposits[0]?.paymentDate ?? r.remittance?.paymentDate ?? '');
     rows.push([
       csvText(`Q${r.quarter}`),
       csvText(r.jurisdiction === 'federal' ? 'Federal' : 'State'),
@@ -677,12 +775,39 @@ export function renderTaxRequirementsCsv(
       csvText(statusLabel(r.status)),
       csvNum(r.amountPaidCents),
       csvNum(r.balanceCents),
-      csvText(r.remittance?.paymentDate ?? ''),
-      csvText(r.remittance?.confirmationReference ?? ''),
+      csvText(dateLabel),
+      csvText(refs),
       csvText(r.remittance?.notes ?? ''),
     ].join(','));
   }
   rows.push('');
+
+  // Section 2B: Individual Tax Deposit Ledger (when deposits are logged)
+  const hasAnyDeposits = report.agencyRows.some(r => r.deposits.length > 0);
+  if (hasAnyDeposits) {
+    rows.push(csvText('SECTION 2B — INDIVIDUAL TAX DEPOSIT LEDGER'));
+    rows.push([
+      'Quarter',
+      'Agency',
+      'Deposit Date',
+      'Amount ($)',
+      'Confirmation Reference',
+      'Notes',
+    ].map(csvText).join(','));
+    for (const r of report.agencyRows) {
+      for (const d of r.deposits) {
+        rows.push([
+          csvText(`Q${r.quarter}`),
+          csvText(r.shortName),
+          csvText(d.paymentDate),
+          csvNum(d.amountCents),
+          csvText(d.confirmationReference ?? ''),
+          csvText(d.notes ?? ''),
+        ].join(','));
+      }
+    }
+    rows.push('');
+  }
 
   // Section 3: Tax Line Item Detail
   rows.push(csvText('SECTION 3 — TAX LINE ITEM DETAIL BY AGENCY'));
@@ -774,8 +899,31 @@ export function renderTaxRequirementsHtml(
   const safeEin = opts.ein ? htmlEsc(opts.ein) : '';
 
   const badgeHtml = (s: PayrollTaxRemittanceStatus) => {
-    const cls = s === 'verified' ? 'badge-verified' : s === 'paid' ? 'badge-paid' : 'badge-unpaid';
+    const cls = s === 'verified'
+      ? 'badge-verified'
+      : s === 'paid'
+        ? 'badge-paid'
+        : s === 'partially_paid'
+          ? 'badge-partial'
+          : 'badge-unpaid';
     return `<span class="badge ${cls}">${statusLabel(s)}</span>`;
+  };
+
+  const renderPaymentRefCell = (r: AgencyRequirementRow) => {
+    if (r.deposits.length > 0) {
+      const items = r.deposits.map(d =>
+        `<div class="sub"><strong>${htmlEsc(d.paymentDate)}</strong> &middot; ${usdFmt(d.amountCents)}${d.confirmationReference ? ` &middot; Ref: ${htmlEsc(d.confirmationReference)}` : ''}${d.notes ? ` (${htmlEsc(d.notes)})` : ''}</div>`,
+      ).join('');
+      const notesHtml = r.remittance?.notes
+        ? `<div class="sub">${htmlEsc(r.remittance.notes)}</div>`
+        : '';
+      return `${r.deposits.length > 1 ? `<div><strong>${r.deposits.length} deposits</strong></div>` : ''}${items}${notesHtml}`;
+    }
+    return `
+      ${r.remittance?.paymentDate ? htmlEsc(r.remittance.paymentDate) : '—'}
+      ${r.remittance?.confirmationReference ? `<div class="sub">Ref: ${htmlEsc(r.remittance.confirmationReference)}</div>` : ''}
+      ${r.remittance?.notes ? `<div class="sub">${htmlEsc(r.remittance.notes)}</div>` : ''}
+    `;
   };
 
   const agencyRowsHtml = report.agencyRows.length === 0
@@ -791,11 +939,7 @@ export function renderTaxRequirementsHtml(
         <td>${badgeHtml(r.status)}</td>
         <td class="num">${usdFmt(r.amountPaidCents)}</td>
         <td class="num ${r.balanceCents > 0 ? 'warn' : r.balanceCents < 0 ? 'over' : ''}">${usdFmt(r.balanceCents)}</td>
-        <td>
-          ${r.remittance?.paymentDate ? htmlEsc(r.remittance.paymentDate) : '—'}
-          ${r.remittance?.confirmationReference ? `<div class="sub">Ref: ${htmlEsc(r.remittance.confirmationReference)}</div>` : ''}
-          ${r.remittance?.notes ? `<div class="sub">${htmlEsc(r.remittance.notes)}</div>` : ''}
-        </td>
+        <td>${renderPaymentRefCell(r)}</td>
       </tr>
     `).join('');
 
@@ -859,6 +1003,7 @@ export function renderTaxRequirementsHtml(
   .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 7.5pt; font-weight: 600; }
   .badge-verified { background: #dcfce7; color: #166534; }
   .badge-paid { background: #dbeafe; color: #1e40af; }
+  .badge-partial { background: #ffedd5; color: #9a3412; }
   .badge-unpaid { background: #fef3c7; color: #92400e; }
   .footer { margin-top: 18px; font-size: 8pt; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 8px; }
 </style>
@@ -1072,7 +1217,7 @@ export function extractUnpaidTaxObligations(
   if (report.payDateRows.length === 0) return null;
 
   const unpaidRows = report.agencyRows.filter(
-    r => r.quarter === report.quarter && r.status === 'unpaid' && r.balanceCents > 0,
+    r => r.quarter === report.quarter && (r.status === 'unpaid' || r.status === 'partially_paid') && r.balanceCents > 0,
   );
   if (unpaidRows.length === 0) return null;
 

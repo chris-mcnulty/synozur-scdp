@@ -6,12 +6,12 @@
  */
 
 import { db } from "../db";
-import { and, eq, desc, gte, lte, isNull, isNotNull, inArray, sql, notInArray } from "drizzle-orm";
+import { and, asc, eq, desc, gte, lte, isNull, isNotNull, inArray, sql, notInArray } from "drizzle-orm";
 import {
   payrollEmployees, payrollCompensation, payrollPaySchedules, payrollDeductions,
   payrollRuns, payrollRunItems, payrollGlAccounts, payrollGlMappings,
   payrollAuditLog, payrollTaxJurisdictions, payrollPtoBalances, payrollAchOriginator,
-  payrollReimbursementLines, payrollTaxRemittances,
+  payrollReimbursementLines, payrollTaxRemittances, payrollTaxRemittanceDeposits,
   users, tenantUsers, tenants, timeEntries, expenses,
   type PayrollEmployee, type InsertPayrollEmployee,
   type PayrollCompensation, type InsertPayrollCompensation,
@@ -26,13 +26,16 @@ import {
   type PayrollPtoBalance,
   type PayrollAchOriginator, type InsertPayrollAchOriginator,
   type PayrollReimbursementLine,
-  type PayrollTaxRemittance, type PayrollTaxAgencyBucket, type PayrollTaxRemittanceStatus,
+  type PayrollTaxRemittance, type PayrollTaxRemittanceDeposit,
+  type PayrollTaxAgencyBucket, type PayrollTaxRemittanceStatus,
 } from "@shared/schema";
 import { computePayroll, type PayrollEngineInputs } from "../services/payroll-engine";
 import {
   buildTaxRequirementsReport,
+  deriveRemittanceStatus,
   extractTaxBreakdownLines,
   isAdditionalMedicareLabel,
+  quarterDateWindow,
   type TaxRequirementsReport,
 } from "../services/payroll-tax-requirements";
 
@@ -1239,6 +1242,47 @@ export const payrollStorage = {
       .orderBy(payrollTaxRemittances.quarter, payrollTaxRemittances.agencyBucket);
   },
 
+  async listTaxRemittanceDeposits(
+    tenantId: string,
+    taxYear: number,
+    quarter?: number,
+  ): Promise<PayrollTaxRemittanceDeposit[]> {
+    const conds = [
+      eq(payrollTaxRemittances.tenantId, tenantId),
+      eq(payrollTaxRemittances.taxYear, taxYear),
+      eq(payrollTaxRemittanceDeposits.tenantId, tenantId),
+    ];
+    if (quarter !== undefined) {
+      conds.push(eq(payrollTaxRemittances.quarter, quarter));
+    }
+    const rows = await db.select({ deposit: payrollTaxRemittanceDeposits })
+      .from(payrollTaxRemittanceDeposits)
+      .innerJoin(payrollTaxRemittances, eq(payrollTaxRemittanceDeposits.remittanceId, payrollTaxRemittances.id))
+      .where(and(...conds))
+      .orderBy(
+        asc(payrollTaxRemittanceDeposits.paymentDate),
+        asc(payrollTaxRemittanceDeposits.createdAt),
+        asc(payrollTaxRemittanceDeposits.id),
+      );
+    return rows.map(r => r.deposit);
+  },
+
+  async listDepositsForRemittance(
+    tenantId: string,
+    remittanceId: string,
+  ): Promise<PayrollTaxRemittanceDeposit[]> {
+    return db.select().from(payrollTaxRemittanceDeposits)
+      .where(and(
+        eq(payrollTaxRemittanceDeposits.tenantId, tenantId),
+        eq(payrollTaxRemittanceDeposits.remittanceId, remittanceId),
+      ))
+      .orderBy(
+        asc(payrollTaxRemittanceDeposits.paymentDate),
+        asc(payrollTaxRemittanceDeposits.createdAt),
+        asc(payrollTaxRemittanceDeposits.id),
+      );
+  },
+
   async getTaxRemittance(
     tenantId: string,
     taxYear: number,
@@ -1255,6 +1299,27 @@ export const payrollStorage = {
     return row;
   },
 
+  async getTaxRemittanceWithDeposits(
+    tenantId: string,
+    taxYear: number,
+    quarter: number,
+    agencyBucket: PayrollTaxAgencyBucket,
+  ): Promise<{
+    remittance: PayrollTaxRemittance | null;
+    deposits: PayrollTaxRemittanceDeposit[];
+    totalDepositedCents: number;
+  }> {
+    const remittance = await this.getTaxRemittance(tenantId, taxYear, quarter, agencyBucket);
+    if (!remittance) {
+      return { remittance: null, deposits: [], totalDepositedCents: 0 };
+    }
+    const deposits = await this.listDepositsForRemittance(tenantId, remittance.id);
+    const totalDepositedCents = deposits.length > 0
+      ? deposits.reduce((sum, d) => sum + d.amountCents, 0)
+      : remittance.amountPaidCents;
+    return { remittance, deposits, totalDepositedCents };
+  },
+
   async getTaxRemittanceById(tenantId: string, id: string): Promise<PayrollTaxRemittance | undefined> {
     const [row] = await db.select().from(payrollTaxRemittances)
       .where(and(
@@ -1262,6 +1327,311 @@ export const payrollStorage = {
         eq(payrollTaxRemittances.id, id),
       ));
     return row;
+  },
+
+  async computeBucketReservedCents(
+    tenantId: string,
+    taxYear: number,
+    quarter: number,
+    agencyBucket: PayrollTaxAgencyBucket,
+    executor: typeof db = db,
+  ): Promise<number> {
+    const { startDate, endDate } = quarterDateWindow(taxYear, quarter);
+    const runItems = await executor.select({
+      runType: payrollRuns.runType,
+      breakdown: payrollRunItems.breakdown,
+    })
+      .from(payrollRunItems)
+      .innerJoin(payrollRuns, eq(payrollRunItems.runId, payrollRuns.id))
+      .innerJoin(payrollEmployees, eq(payrollRunItems.employeeId, payrollEmployees.id))
+      .where(and(
+        eq(payrollRunItems.tenantId, tenantId),
+        eq(payrollRuns.status, 'finalized'),
+        eq(payrollEmployees.employeeType, 'w2'),
+        gte(payrollRuns.payDate, startDate),
+        lte(payrollRuns.payDate, endDate),
+      ));
+
+    let total = 0;
+    for (const item of runItems) {
+      for (const tl of extractTaxBreakdownLines(item.breakdown, item.runType)) {
+        if (tl.bucket === agencyBucket) {
+          total += tl.amountCents;
+        }
+      }
+    }
+    return total;
+  },
+
+  async addTaxRemittanceDeposit(
+    tenantId: string,
+    data: {
+      taxYear: number;
+      quarter: number;
+      agencyBucket: PayrollTaxAgencyBucket;
+      amountCents: number;
+      paymentDate: string;
+      confirmationReference?: string | null;
+      notes?: string | null;
+    },
+    actorUserId: string,
+  ): Promise<{
+    deposit: PayrollTaxRemittanceDeposit;
+    remittance: PayrollTaxRemittance;
+    deposits: PayrollTaxRemittanceDeposit[];
+  }> {
+    return db.transaction(async (tx) => {
+      let [remittance] = await tx.select().from(payrollTaxRemittances)
+        .where(and(
+          eq(payrollTaxRemittances.tenantId, tenantId),
+          eq(payrollTaxRemittances.taxYear, data.taxYear),
+          eq(payrollTaxRemittances.quarter, data.quarter),
+          eq(payrollTaxRemittances.agencyBucket, data.agencyBucket),
+        ));
+
+      if (!remittance) {
+        await tx.insert(payrollTaxRemittances)
+          .values({
+            tenantId,
+            taxYear: data.taxYear,
+            quarter: data.quarter,
+            agencyBucket: data.agencyBucket,
+            status: 'unpaid',
+            amountPaidCents: 0,
+            recordedBy: actorUserId,
+          })
+          .onConflictDoNothing();
+        [remittance] = await tx.select().from(payrollTaxRemittances)
+          .where(and(
+            eq(payrollTaxRemittances.tenantId, tenantId),
+            eq(payrollTaxRemittances.taxYear, data.taxYear),
+            eq(payrollTaxRemittances.quarter, data.quarter),
+            eq(payrollTaxRemittances.agencyBucket, data.agencyBucket),
+          ));
+      }
+
+      const [deposit] = await tx.insert(payrollTaxRemittanceDeposits)
+        .values({
+          tenantId,
+          remittanceId: remittance.id,
+          amountCents: data.amountCents,
+          paymentDate: data.paymentDate,
+          confirmationReference: data.confirmationReference ?? null,
+          notes: data.notes ?? null,
+          recordedBy: actorUserId,
+        })
+        .returning();
+
+      const deposits = await tx.select().from(payrollTaxRemittanceDeposits)
+        .where(and(
+          eq(payrollTaxRemittanceDeposits.tenantId, tenantId),
+          eq(payrollTaxRemittanceDeposits.remittanceId, remittance.id),
+        ))
+        .orderBy(
+          asc(payrollTaxRemittanceDeposits.paymentDate),
+          asc(payrollTaxRemittanceDeposits.createdAt),
+          asc(payrollTaxRemittanceDeposits.id),
+        );
+
+      const totalDepositedCents = deposits.reduce((sum, d) => sum + d.amountCents, 0);
+      const latest = deposits[deposits.length - 1] ?? null;
+      const reservedCents = await this.computeBucketReservedCents(
+        tenantId,
+        remittance.taxYear,
+        remittance.quarter,
+        remittance.agencyBucket as PayrollTaxAgencyBucket,
+        tx as any,
+      );
+      const nextStatus = deriveRemittanceStatus({
+        totalReservedCents: reservedCents,
+        amountPaidCents: totalDepositedCents,
+        storedStatus: null,
+      });
+
+      const now = new Date();
+      const [updatedRemittance] = await tx.update(payrollTaxRemittances)
+        .set({
+          status: nextStatus,
+          amountPaidCents: totalDepositedCents,
+          paymentDate: latest?.paymentDate ?? null,
+          confirmationReference: latest?.confirmationReference ?? null,
+          recordedBy: actorUserId,
+          verifiedBy: null,
+          verifiedAt: null,
+          updatedAt: now,
+        })
+        .where(and(
+          eq(payrollTaxRemittances.tenantId, tenantId),
+          eq(payrollTaxRemittances.id, remittance.id),
+        ))
+        .returning();
+
+      return { deposit, remittance: updatedRemittance, deposits };
+    });
+  },
+
+  async updateTaxRemittanceDeposit(
+    tenantId: string,
+    depositId: string,
+    data: Partial<{
+      amountCents: number;
+      paymentDate: string;
+      confirmationReference: string | null;
+      notes: string | null;
+    }>,
+    actorUserId: string,
+  ): Promise<{
+    deposit: PayrollTaxRemittanceDeposit;
+    remittance: PayrollTaxRemittance;
+    deposits: PayrollTaxRemittanceDeposit[];
+  } | undefined> {
+    return db.transaction(async (tx) => {
+      const [existing] = await tx.select().from(payrollTaxRemittanceDeposits)
+        .where(and(
+          eq(payrollTaxRemittanceDeposits.tenantId, tenantId),
+          eq(payrollTaxRemittanceDeposits.id, depositId),
+        ));
+      if (!existing) return undefined;
+
+      const now = new Date();
+      const [deposit] = await tx.update(payrollTaxRemittanceDeposits)
+        .set({
+          ...(data.amountCents !== undefined ? { amountCents: data.amountCents } : {}),
+          ...(data.paymentDate !== undefined ? { paymentDate: data.paymentDate } : {}),
+          ...(data.confirmationReference !== undefined ? { confirmationReference: data.confirmationReference } : {}),
+          ...(data.notes !== undefined ? { notes: data.notes } : {}),
+          recordedBy: actorUserId,
+          updatedAt: now,
+        })
+        .where(and(
+          eq(payrollTaxRemittanceDeposits.tenantId, tenantId),
+          eq(payrollTaxRemittanceDeposits.id, depositId),
+        ))
+        .returning();
+
+      const [remittance] = await tx.select().from(payrollTaxRemittances)
+        .where(and(
+          eq(payrollTaxRemittances.tenantId, tenantId),
+          eq(payrollTaxRemittances.id, existing.remittanceId),
+        ));
+
+      const deposits = await tx.select().from(payrollTaxRemittanceDeposits)
+        .where(and(
+          eq(payrollTaxRemittanceDeposits.tenantId, tenantId),
+          eq(payrollTaxRemittanceDeposits.remittanceId, existing.remittanceId),
+        ))
+        .orderBy(
+          asc(payrollTaxRemittanceDeposits.paymentDate),
+          asc(payrollTaxRemittanceDeposits.createdAt),
+          asc(payrollTaxRemittanceDeposits.id),
+        );
+
+      const totalDepositedCents = deposits.reduce((sum, d) => sum + d.amountCents, 0);
+      const latest = deposits[deposits.length - 1] ?? null;
+      const reservedCents = await this.computeBucketReservedCents(
+        tenantId,
+        remittance.taxYear,
+        remittance.quarter,
+        remittance.agencyBucket as PayrollTaxAgencyBucket,
+        tx as any,
+      );
+      const nextStatus = deriveRemittanceStatus({
+        totalReservedCents: reservedCents,
+        amountPaidCents: totalDepositedCents,
+        storedStatus: null,
+      });
+
+      const [updatedRemittance] = await tx.update(payrollTaxRemittances)
+        .set({
+          status: nextStatus,
+          amountPaidCents: totalDepositedCents,
+          paymentDate: latest?.paymentDate ?? null,
+          confirmationReference: latest?.confirmationReference ?? null,
+          recordedBy: actorUserId,
+          verifiedBy: null,
+          verifiedAt: null,
+          updatedAt: now,
+        })
+        .where(and(
+          eq(payrollTaxRemittances.tenantId, tenantId),
+          eq(payrollTaxRemittances.id, remittance.id),
+        ))
+        .returning();
+
+      return { deposit, remittance: updatedRemittance, deposits };
+    });
+  },
+
+  async deleteTaxRemittanceDeposit(
+    tenantId: string,
+    depositId: string,
+    actorUserId: string,
+  ): Promise<{
+    deleted: PayrollTaxRemittanceDeposit;
+    remittance: PayrollTaxRemittance;
+    deposits: PayrollTaxRemittanceDeposit[];
+  } | undefined> {
+    return db.transaction(async (tx) => {
+      const [deleted] = await tx.delete(payrollTaxRemittanceDeposits)
+        .where(and(
+          eq(payrollTaxRemittanceDeposits.tenantId, tenantId),
+          eq(payrollTaxRemittanceDeposits.id, depositId),
+        ))
+        .returning();
+      if (!deleted) return undefined;
+
+      const [remittance] = await tx.select().from(payrollTaxRemittances)
+        .where(and(
+          eq(payrollTaxRemittances.tenantId, tenantId),
+          eq(payrollTaxRemittances.id, deleted.remittanceId),
+        ));
+
+      const deposits = await tx.select().from(payrollTaxRemittanceDeposits)
+        .where(and(
+          eq(payrollTaxRemittanceDeposits.tenantId, tenantId),
+          eq(payrollTaxRemittanceDeposits.remittanceId, deleted.remittanceId),
+        ))
+        .orderBy(
+          asc(payrollTaxRemittanceDeposits.paymentDate),
+          asc(payrollTaxRemittanceDeposits.createdAt),
+          asc(payrollTaxRemittanceDeposits.id),
+        );
+
+      const totalDepositedCents = deposits.reduce((sum, d) => sum + d.amountCents, 0);
+      const latest = deposits[deposits.length - 1] ?? null;
+      const reservedCents = await this.computeBucketReservedCents(
+        tenantId,
+        remittance.taxYear,
+        remittance.quarter,
+        remittance.agencyBucket as PayrollTaxAgencyBucket,
+        tx as any,
+      );
+      const nextStatus = deriveRemittanceStatus({
+        totalReservedCents: reservedCents,
+        amountPaidCents: totalDepositedCents,
+        storedStatus: null,
+      });
+
+      const now = new Date();
+      const [updatedRemittance] = await tx.update(payrollTaxRemittances)
+        .set({
+          status: nextStatus,
+          amountPaidCents: totalDepositedCents,
+          paymentDate: latest?.paymentDate ?? null,
+          confirmationReference: latest?.confirmationReference ?? null,
+          recordedBy: actorUserId,
+          verifiedBy: null,
+          verifiedAt: null,
+          updatedAt: now,
+        })
+        .where(and(
+          eq(payrollTaxRemittances.tenantId, tenantId),
+          eq(payrollTaxRemittances.id, remittance.id),
+        ))
+        .returning();
+
+      return { deleted, remittance: updatedRemittance, deposits };
+    });
   },
 
   async upsertTaxRemittance(
@@ -1280,16 +1650,36 @@ export const payrollStorage = {
   ): Promise<PayrollTaxRemittance> {
     const existing = await this.getTaxRemittance(tenantId, data.taxYear, data.quarter, data.agencyBucket);
     const now = new Date();
-    const isVerified = data.status === 'verified';
+    const reservedCents = await this.computeBucketReservedCents(
+      tenantId,
+      data.taxYear,
+      data.quarter,
+      data.agencyBucket,
+    );
+
     if (existing) {
+      const existingDeposits = await this.listDepositsForRemittance(tenantId, existing.id);
+      const effectiveAmountCents = existingDeposits.length > 0
+        ? existingDeposits.reduce((sum, d) => sum + d.amountCents, 0)
+        : data.amountPaidCents;
+      const effectiveStatus = deriveRemittanceStatus({
+        totalReservedCents: reservedCents,
+        amountPaidCents: effectiveAmountCents,
+        storedStatus: data.status,
+      });
+      if (data.status === 'verified' && effectiveStatus !== 'verified') {
+        throw new Error('Cannot mark as verified until cumulative deposits cover the reserved liability.');
+      }
+      const isVerified = effectiveStatus === 'verified';
       const verifiedBy = isVerified ? (existing.verifiedBy ?? actorUserId) : null;
       const verifiedAt = isVerified ? (existing.verifiedAt ?? now) : null;
+      const latestDeposit = existingDeposits[existingDeposits.length - 1] ?? null;
       const [row] = await db.update(payrollTaxRemittances)
         .set({
-          status: data.status,
-          amountPaidCents: data.amountPaidCents,
-          paymentDate: data.paymentDate ?? null,
-          confirmationReference: data.confirmationReference ?? null,
+          status: effectiveStatus,
+          amountPaidCents: effectiveAmountCents,
+          paymentDate: latestDeposit?.paymentDate ?? data.paymentDate ?? null,
+          confirmationReference: latestDeposit?.confirmationReference ?? data.confirmationReference ?? null,
           notes: data.notes ?? null,
           recordedBy: actorUserId,
           verifiedBy,
@@ -1300,13 +1690,23 @@ export const payrollStorage = {
         .returning();
       return row;
     }
+
+    const effectiveStatus = deriveRemittanceStatus({
+      totalReservedCents: reservedCents,
+      amountPaidCents: data.amountPaidCents,
+      storedStatus: data.status,
+    });
+    if (data.status === 'verified' && effectiveStatus !== 'verified') {
+      throw new Error('Cannot mark as verified until cumulative deposits cover the reserved liability.');
+    }
+    const isVerified = effectiveStatus === 'verified';
     const [row] = await db.insert(payrollTaxRemittances)
       .values({
         tenantId,
         taxYear: data.taxYear,
         quarter: data.quarter,
         agencyBucket: data.agencyBucket,
-        status: data.status,
+        status: effectiveStatus,
         amountPaidCents: data.amountPaidCents,
         paymentDate: data.paymentDate ?? null,
         confirmationReference: data.confirmationReference ?? null,
@@ -1333,15 +1733,33 @@ export const payrollStorage = {
   ): Promise<PayrollTaxRemittance | undefined> {
     const existing = await this.getTaxRemittanceById(tenantId, id);
     if (!existing) return undefined;
-    const nextStatus = data.status ?? (existing.status as PayrollTaxRemittanceStatus);
+    const existingDeposits = await this.listDepositsForRemittance(tenantId, existing.id);
+    const effectiveAmountCents = existingDeposits.length > 0
+      ? existingDeposits.reduce((sum, d) => sum + d.amountCents, 0)
+      : (data.amountPaidCents ?? existing.amountPaidCents);
+    const requestedStatus = data.status ?? (existing.status as PayrollTaxRemittanceStatus);
+    const reservedCents = await this.computeBucketReservedCents(
+      tenantId,
+      existing.taxYear,
+      existing.quarter,
+      existing.agencyBucket as PayrollTaxAgencyBucket,
+    );
+    const effectiveStatus = deriveRemittanceStatus({
+      totalReservedCents: reservedCents,
+      amountPaidCents: effectiveAmountCents,
+      storedStatus: requestedStatus,
+    });
+    if (data.status === 'verified' && effectiveStatus !== 'verified') {
+      throw new Error('Cannot mark as verified until cumulative deposits cover the reserved liability.');
+    }
     const now = new Date();
-    const isVerified = nextStatus === 'verified';
+    const isVerified = effectiveStatus === 'verified';
     const [row] = await db.update(payrollTaxRemittances)
       .set({
-        ...(data.status !== undefined ? { status: data.status } : {}),
-        ...(data.amountPaidCents !== undefined ? { amountPaidCents: data.amountPaidCents } : {}),
-        ...(data.paymentDate !== undefined ? { paymentDate: data.paymentDate } : {}),
-        ...(data.confirmationReference !== undefined ? { confirmationReference: data.confirmationReference } : {}),
+        status: effectiveStatus,
+        amountPaidCents: effectiveAmountCents,
+        ...(existingDeposits.length === 0 && data.paymentDate !== undefined ? { paymentDate: data.paymentDate } : {}),
+        ...(existingDeposits.length === 0 && data.confirmationReference !== undefined ? { confirmationReference: data.confirmationReference } : {}),
         ...(data.notes !== undefined ? { notes: data.notes } : {}),
         recordedBy: actorUserId,
         verifiedBy: isVerified ? (existing.verifiedBy ?? actorUserId) : null,
@@ -1363,7 +1781,7 @@ export const payrollStorage = {
   async getTaxRequirements(tenantId: string, year: number, quarter: number | null): Promise<TaxRequirementsReport> {
     const yearStart = `${year}-01-01`;
     const yearEnd = `${year}-12-31`;
-    const [runItems, remittances] = await Promise.all([
+    const [runItems, remittances, deposits] = await Promise.all([
       db.select({
         runId: payrollRuns.id,
         payDate: payrollRuns.payDate,
@@ -1385,6 +1803,7 @@ export const payrollStorage = {
           lte(payrollRuns.payDate, yearEnd),
         )),
       this.listTaxRemittances(tenantId, year),
+      this.listTaxRemittanceDeposits(tenantId, year),
     ]);
 
     return buildTaxRequirementsReport({
@@ -1392,6 +1811,7 @@ export const payrollStorage = {
       quarter,
       runItems,
       remittances,
+      deposits,
     });
   },
 

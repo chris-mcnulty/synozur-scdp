@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -17,18 +17,30 @@ import { downloadAuthenticatedFile } from "@/lib/authenticated-download";
 import { useToast } from "@/hooks/use-toast";
 import { fmtMoney, fmtDate } from "@/lib/payroll-format";
 import {
-  Download, FileSpreadsheet, FileText, CheckCircle2, Clock, AlertTriangle,
-  ChevronDown, ChevronRight, Landmark, ShieldCheck, Pencil, Trash2, Loader2,
+  FileSpreadsheet, FileText, CheckCircle2, Clock, AlertTriangle, CircleDot,
+  ChevronDown, ChevronRight, Landmark, ShieldCheck, Pencil, Trash2, Loader2, Plus, X,
 } from "lucide-react";
 
 type TaxAgencyBucket = 'irs-941' | 'irs-futa' | 'wa-esd' | 'state-other';
-type TaxRemittanceStatus = 'unpaid' | 'paid' | 'verified';
+type TaxRemittanceStatus = 'unpaid' | 'partially_paid' | 'paid' | 'verified';
 
 interface TaxLineDetail {
   label: string;
   employeeCents: number;
   employerCents: number;
   totalCents: number;
+}
+
+interface TaxRemittanceDepositSummary {
+  id: string;
+  remittanceId: string;
+  amountCents: number;
+  paymentDate: string;
+  confirmationReference: string | null;
+  notes: string | null;
+  recordedBy: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 interface TaxRemittanceSummary {
@@ -60,6 +72,7 @@ interface AgencyRequirementRow {
   employerCents: number;
   totalReservedCents: number;
   remittance: TaxRemittanceSummary | null;
+  deposits: TaxRemittanceDepositSummary[];
   status: TaxRemittanceStatus;
   amountPaidCents: number;
   balanceCents: number;
@@ -111,6 +124,7 @@ interface TaxRequirementsReport {
     remittanceCounts: {
       total: number;
       unpaid: number;
+      partiallyPaid: number;
       paid: number;
       verified: number;
     };
@@ -156,6 +170,14 @@ function StatusBadge({ status }: { status: TaxRemittanceStatus }) {
       </Badge>
     );
   }
+  if (status === 'partially_paid') {
+    return (
+      <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100 dark:bg-amber-950 dark:text-amber-300 border-amber-200 dark:border-amber-800 gap-1">
+        <CircleDot className="h-3 w-3" />
+        Partially Paid
+      </Badge>
+    );
+  }
   return (
     <Badge variant="outline" className="text-amber-700 dark:text-amber-400 border-amber-300 dark:border-amber-700 gap-1">
       <Clock className="h-3 w-3" />
@@ -180,18 +202,30 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [exporting, setExporting] = useState<'csv' | 'pdf' | null>(null);
 
-  // Payment confirmation dialog state
-  const [editingRow, setEditingRow] = useState<AgencyRequirementRow | null>(null);
-  const [formStatus, setFormStatus] = useState<TaxRemittanceStatus>('paid');
-  const [formAmountDollars, setFormAmountDollars] = useState<string>('');
-  const [formPaymentDate, setFormPaymentDate] = useState<string>('');
-  const [formReference, setFormReference] = useState<string>('');
-  const [formNotes, setFormNotes] = useState<string>('');
+  // Deposits & reconciliation dialog state
+  const [editingTarget, setEditingTarget] = useState<{ quarter: number; agencyBucket: TaxAgencyBucket } | null>(null);
+  const [editingDepositId, setEditingDepositId] = useState<string | null>(null);
+  const [depositAmountDollars, setDepositAmountDollars] = useState<string>('');
+  const [depositDate, setDepositDate] = useState<string>('');
+  const [depositRef, setDepositRef] = useState<string>('');
+  const [depositNotes, setDepositNotes] = useState<string>('');
+  const [quarterNotes, setQuarterNotes] = useState<string>('');
 
   const queryUrl = `/api/payroll/tax-requirements?year=${year}&quarter=${quarterFilter}`;
   const { data: report, isLoading, error } = useQuery<TaxRequirementsReport>({
     queryKey: [queryUrl],
   });
+
+  const editingRow = editingTarget
+    ? (report?.agencyRows.find(
+        r => r.quarter === editingTarget.quarter && r.agencyBucket === editingTarget.agencyBucket,
+      ) ?? null)
+    : null;
+
+  useEffect(() => {
+    if (!editingRow) return;
+    setQuarterNotes(editingRow.remittance?.notes ?? '');
+  }, [editingRow?.quarter, editingRow?.agencyBucket, editingRow?.remittance?.notes]);
 
   const invalidateTaxRequirements = () => {
     queryClient.invalidateQueries({
@@ -199,39 +233,126 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
     });
   };
 
-  const saveRemittance = useMutation({
+  const resetDepositForm = (defaultRemainingCents: number) => {
+    setEditingDepositId(null);
+    setDepositAmountDollars(defaultRemainingCents > 0 ? (defaultRemainingCents / 100).toFixed(2) : '');
+    setDepositDate(new Date().toISOString().slice(0, 10));
+    setDepositRef('');
+    setDepositNotes('');
+  };
+
+  const saveDeposit = useMutation({
     mutationFn: async () => {
       if (!editingRow) throw new Error('No agency selected');
-      const parsedDollars = parseFloat(formAmountDollars || '0');
-      if (!Number.isFinite(parsedDollars) || parsedDollars < 0) {
-        throw new Error('Amount paid must be a valid non-negative dollar amount');
+      const parsedDollars = parseFloat(depositAmountDollars || '0');
+      if (!Number.isFinite(parsedDollars) || parsedDollars <= 0) {
+        throw new Error('Deposit amount must be greater than $0.00');
       }
-      const amountPaidCents = Math.round(parsedDollars * 100);
+      if (!depositDate.trim()) {
+        throw new Error('Deposit date is required');
+      }
+      const amountCents = Math.round(parsedDollars * 100);
+      if (editingDepositId) {
+        return apiRequest(`/api/payroll/tax-remittances/deposits/${editingDepositId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            amountCents,
+            paymentDate: depositDate.trim(),
+            confirmationReference: depositRef.trim() || null,
+            notes: depositNotes.trim() || null,
+          }),
+        });
+      }
+      return apiRequest('/api/payroll/tax-remittances/deposits', {
+        method: 'POST',
+        body: JSON.stringify({
+          taxYear: Number(year),
+          quarter: editingRow.quarter,
+          agencyBucket: editingRow.agencyBucket,
+          amountCents,
+          paymentDate: depositDate.trim(),
+          confirmationReference: depositRef.trim() || null,
+          notes: depositNotes.trim() || null,
+        }),
+      });
+    },
+    onSuccess: (res: any) => {
+      invalidateTaxRequirements();
+      const updatedPaid = res?.remittance?.amountPaidCents ?? 0;
+      const nextRemaining = editingRow ? Math.max(0, editingRow.totalReservedCents - updatedPaid) : 0;
+      toast({
+        title: editingDepositId ? 'Deposit updated' : 'Deposit recorded',
+        description: editingRow
+          ? `Q${editingRow.quarter} ${editingRow.shortName} cumulative deposits updated.`
+          : undefined,
+      });
+      resetDepositForm(nextRemaining);
+    },
+    onError: (err: any) => {
+      toast({
+        title: 'Could not save deposit',
+        description: err?.message || 'Unexpected error',
+        variant: 'destructive',
+      });
+    },
+  });
+
+  const deleteDeposit = useMutation({
+    mutationFn: async (depositId: string) => {
+      return apiRequest(`/api/payroll/tax-remittances/deposits/${depositId}`, { method: 'DELETE' });
+    },
+    onSuccess: (res: any, deletedId: string) => {
+      invalidateTaxRequirements();
+      if (editingDepositId === deletedId) {
+        const updatedPaid = res?.remittance?.amountPaidCents ?? 0;
+        const nextRemaining = editingRow ? Math.max(0, editingRow.totalReservedCents - updatedPaid) : 0;
+        resetDepositForm(nextRemaining);
+      }
+      toast({ title: 'Deposit removed' });
+    },
+    onError: (err: any) => {
+      toast({
+        title: 'Could not remove deposit',
+        description: err?.message || 'Unexpected error',
+        variant: 'destructive',
+      });
+    },
+  });
+
+  const updateQuarterRemittance = useMutation({
+    mutationFn: async (payload: { status?: TaxRemittanceStatus; notes?: string | null }) => {
+      if (!editingRow) throw new Error('No agency selected');
+      if (editingRow.remittance) {
+        return apiRequest(`/api/payroll/tax-remittances/${editingRow.remittance.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+      }
       return apiRequest('/api/payroll/tax-remittances', {
         method: 'POST',
         body: JSON.stringify({
           taxYear: Number(year),
           quarter: editingRow.quarter,
           agencyBucket: editingRow.agencyBucket,
-          status: formStatus,
-          amountPaidCents,
-          paymentDate: formPaymentDate.trim() || null,
-          confirmationReference: formReference.trim() || null,
-          notes: formNotes.trim() || null,
+          status: payload.status ?? editingRow.status,
+          amountPaidCents: editingRow.amountPaidCents,
+          notes: payload.notes ?? null,
         }),
       });
     },
-    onSuccess: () => {
+    onSuccess: (_res, vars) => {
       invalidateTaxRequirements();
-      toast({
-        title: 'Payment confirmation saved',
-        description: editingRow ? `Updated Q${editingRow.quarter} ${editingRow.shortName} remittance status.` : undefined,
-      });
-      setEditingRow(null);
+      if (vars.status === 'verified') {
+        toast({ title: 'Quarter marked as verified' });
+      } else if (vars.status === 'paid') {
+        toast({ title: 'Verification removed' });
+      } else {
+        toast({ title: 'Accountant notes saved' });
+      }
     },
     onError: (err: any) => {
       toast({
-        title: 'Could not save payment confirmation',
+        title: 'Could not update remittance',
         description: err?.message || 'Unexpected error',
         variant: 'destructive',
       });
@@ -244,12 +365,13 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
     },
     onSuccess: () => {
       invalidateTaxRequirements();
-      toast({ title: 'Payment confirmation cleared' });
-      setEditingRow(null);
+      toast({ title: 'All deposits & confirmation cleared' });
+      setEditingTarget(null);
+      setEditingDepositId(null);
     },
     onError: (err: any) => {
       toast({
-        title: 'Could not clear payment confirmation',
+        title: 'Could not clear remittance',
         description: err?.message || 'Unexpected error',
         variant: 'destructive',
       });
@@ -257,37 +379,17 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
   });
 
   const openPaymentDialog = (row: AgencyRequirementRow) => {
-    setEditingRow(row);
-    const existing = row.remittance;
-    if (existing) {
-      setFormStatus(existing.status);
-      setFormAmountDollars((existing.amountPaidCents / 100).toFixed(2));
-      setFormPaymentDate(existing.paymentDate ?? '');
-      setFormReference(existing.confirmationReference ?? '');
-      setFormNotes(existing.notes ?? '');
-    } else {
-      // Pre-fill sensible defaults when logging a brand-new payment confirmation
-      setFormStatus('paid');
-      setFormAmountDollars((Math.max(0, row.totalReservedCents) / 100).toFixed(2));
-      setFormPaymentDate(new Date().toISOString().slice(0, 10));
-      setFormReference('');
-      setFormNotes('');
-    }
+    setEditingTarget({ quarter: row.quarter, agencyBucket: row.agencyBucket });
+    setQuarterNotes(row.remittance?.notes ?? '');
+    resetDepositForm(Math.max(0, row.balanceCents));
   };
 
-  const handleStatusChange = (next: TaxRemittanceStatus) => {
-    setFormStatus(next);
-    if (!editingRow) return;
-    const currentAmount = parseFloat(formAmountDollars || '0');
-    if (next === 'unpaid') {
-      setFormAmountDollars('0.00');
-      setFormPaymentDate('');
-    } else if ((next === 'paid' || next === 'verified') && (!Number.isFinite(currentAmount) || currentAmount === 0)) {
-      setFormAmountDollars((Math.max(0, editingRow.totalReservedCents) / 100).toFixed(2));
-      if (!formPaymentDate) {
-        setFormPaymentDate(new Date().toISOString().slice(0, 10));
-      }
-    }
+  const startEditDeposit = (dep: TaxRemittanceDepositSummary) => {
+    setEditingDepositId(dep.id);
+    setDepositAmountDollars((dep.amountCents / 100).toFixed(2));
+    setDepositDate(dep.paymentDate);
+    setDepositRef(dep.confirmationReference ?? '');
+    setDepositNotes(dep.notes ?? '');
   };
 
   const handleExport = async (format: 'csv' | 'pdf') => {
@@ -375,7 +477,8 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
             <div className="text-xs text-muted-foreground">
               {ytd && ytd.remittanceCounts.total > 0 ? (
                 <span>
-                  {ytd.remittanceCounts.verified} verified · {ytd.remittanceCounts.paid} paid · {ytd.remittanceCounts.unpaid} unpaid
+                  {ytd.remittanceCounts.verified} verified · {ytd.remittanceCounts.paid} paid
+                  {ytd.remittanceCounts.partiallyPaid > 0 ? ` · ${ytd.remittanceCounts.partiallyPaid} partial` : ''} · {ytd.remittanceCounts.unpaid} unpaid
                 </span>
               ) : (
                 <span>No finalized tax obligations for {year}</span>
@@ -501,18 +604,20 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
                     {report.agencyRows.map(row => {
                       const rowKey = `${row.quarter}:${row.agencyBucket}`;
                       const isExpanded = expandedKey === rowKey;
+                      const canExpand = row.lines.length > 0 || row.deposits.length > 0;
+                      const latestDeposit = row.deposits.length > 0 ? row.deposits[row.deposits.length - 1] : null;
                       return (
                         <Fragment key={rowKey}>
                           <tr className="hover:bg-muted/30" data-testid={`row-agency-${row.quarter}-${row.agencyBucket}`}>
                             <td className="py-2.5 px-3 font-medium">Q{row.quarter}</td>
                             <td className="py-2.5 px-3">
                               <div className="flex items-start gap-1.5">
-                                {row.lines.length > 0 ? (
+                                {canExpand ? (
                                   <button
                                     type="button"
                                     onClick={() => setExpandedKey(isExpanded ? null : rowKey)}
                                     className="mt-0.5 text-muted-foreground hover:text-foreground"
-                                    aria-label={`Toggle tax line detail for Q${row.quarter} ${row.shortName}`}
+                                    aria-label={`Toggle tax detail for Q${row.quarter} ${row.shortName}`}
                                   >
                                     {isExpanded
                                       ? <ChevronDown className="h-4 w-4" />
@@ -529,17 +634,31 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
                                     </Badge>
                                   </div>
                                   <div className="text-xs text-muted-foreground">{row.formReference}</div>
-                                  {row.remittance?.confirmationReference && (
+                                  {row.deposits.length > 1 ? (
+                                    <div className="text-xs text-muted-foreground">
+                                      {row.deposits.length} deposits · latest {fmtDate(latestDeposit!.paymentDate)}
+                                      {latestDeposit?.confirmationReference ? ` (${latestDeposit.confirmationReference})` : ''}
+                                    </div>
+                                  ) : row.deposits.length === 1 ? (
+                                    <div className="text-xs text-muted-foreground">
+                                      {row.deposits[0].confirmationReference ? (
+                                        <>
+                                          Ref: <span className="font-mono">{row.deposits[0].confirmationReference}</span> · {fmtDate(row.deposits[0].paymentDate)}
+                                        </>
+                                      ) : (
+                                        <>Paid on {fmtDate(row.deposits[0].paymentDate)}</>
+                                      )}
+                                    </div>
+                                  ) : row.remittance?.confirmationReference ? (
                                     <div className="text-xs text-muted-foreground">
                                       Ref: <span className="font-mono">{row.remittance.confirmationReference}</span>
                                       {row.remittance.paymentDate ? ` · ${fmtDate(row.remittance.paymentDate)}` : ''}
                                     </div>
-                                  )}
-                                  {!row.remittance?.confirmationReference && row.remittance?.paymentDate && (
+                                  ) : row.remittance?.paymentDate ? (
                                     <div className="text-xs text-muted-foreground">
                                       Paid on {fmtDate(row.remittance.paymentDate)}
                                     </div>
-                                  )}
+                                  ) : null}
                                 </div>
                               </div>
                             </td>
@@ -563,45 +682,94 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
                             </td>
                             <td className="py-2.5 px-3 text-right">
                               <Button
-                                variant={row.remittance ? 'ghost' : 'outline'}
+                                variant={row.deposits.length > 0 || row.remittance ? 'ghost' : 'outline'}
                                 size="sm"
                                 onClick={() => openPaymentDialog(row)}
                                 data-testid={`btn-remit-${row.quarter}-${row.agencyBucket}`}
                               >
-                                <Pencil className="h-3.5 w-3.5 mr-1" />
-                                {row.remittance ? 'Edit' : 'Confirm'}
+                                {row.deposits.length > 0 ? (
+                                  <>
+                                    <Pencil className="h-3.5 w-3.5 mr-1" />
+                                    Deposits ({row.deposits.length})
+                                  </>
+                                ) : row.remittance ? (
+                                  <>
+                                    <Pencil className="h-3.5 w-3.5 mr-1" />
+                                    Manage
+                                  </>
+                                ) : (
+                                  <>
+                                    <Plus className="h-3.5 w-3.5 mr-1" />
+                                    Log Deposit
+                                  </>
+                                )}
                               </Button>
                             </td>
                           </tr>
-                          {isExpanded && row.lines.length > 0 && (
+                          {isExpanded && canExpand && (
                             <tr className="bg-muted/20">
-                              <td colSpan={9} className="px-6 py-3">
-                                <div className="text-xs font-medium text-muted-foreground mb-1.5">
-                                  Tax line breakdown — Q{row.quarter} {row.agencyName}
-                                </div>
-                                <table className="w-full text-xs">
-                                  <thead>
-                                    <tr className="text-muted-foreground border-b">
-                                      <th className="py-1 text-left font-medium">Tax Line</th>
-                                      <th className="py-1 text-right font-medium">Employee Withheld</th>
-                                      <th className="py-1 text-right font-medium">Employer Portion</th>
-                                      <th className="py-1 text-right font-medium">Total</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-border/50">
-                                    {row.lines.map(l => (
-                                      <tr key={l.label}>
-                                        <td className="py-1.5">{l.label}</td>
-                                        <td className="py-1.5 text-right tabular-nums text-muted-foreground">{fmtMoney(l.employeeCents)}</td>
-                                        <td className="py-1.5 text-right tabular-nums text-muted-foreground">{fmtMoney(l.employerCents)}</td>
-                                        <td className="py-1.5 text-right tabular-nums font-medium">{fmtMoney(l.totalCents)}</td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
+                              <td colSpan={9} className="px-6 py-3 space-y-4">
+                                {row.lines.length > 0 && (
+                                  <div>
+                                    <div className="text-xs font-medium text-muted-foreground mb-1.5">
+                                      Tax line breakdown — Q{row.quarter} {row.agencyName}
+                                    </div>
+                                    <table className="w-full text-xs">
+                                      <thead>
+                                        <tr className="text-muted-foreground border-b">
+                                          <th className="py-1 text-left font-medium">Tax Line</th>
+                                          <th className="py-1 text-right font-medium">Employee Withheld</th>
+                                          <th className="py-1 text-right font-medium">Employer Portion</th>
+                                          <th className="py-1 text-right font-medium">Total</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-border/50">
+                                        {row.lines.map(l => (
+                                          <tr key={l.label}>
+                                            <td className="py-1.5">{l.label}</td>
+                                            <td className="py-1.5 text-right tabular-nums text-muted-foreground">{fmtMoney(l.employeeCents)}</td>
+                                            <td className="py-1.5 text-right tabular-nums text-muted-foreground">{fmtMoney(l.employerCents)}</td>
+                                            <td className="py-1.5 text-right tabular-nums font-medium">{fmtMoney(l.totalCents)}</td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                )}
+                                {row.deposits.length > 0 && (
+                                  <div>
+                                    <div className="text-xs font-medium text-muted-foreground mb-1.5">
+                                      Recorded deposits ({row.deposits.length})
+                                    </div>
+                                    <table className="w-full text-xs">
+                                      <thead>
+                                        <tr className="text-muted-foreground border-b">
+                                          <th className="py-1 text-left font-medium">Deposit Date</th>
+                                          <th className="py-1 text-left font-medium">EFTPS / Agency Ref</th>
+                                          <th className="py-1 text-left font-medium">Notes</th>
+                                          <th className="py-1 text-right font-medium">Amount</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-border/50">
+                                        {row.deposits.map(d => (
+                                          <tr key={d.id}>
+                                            <td className="py-1.5 whitespace-nowrap">{fmtDate(d.paymentDate)}</td>
+                                            <td className="py-1.5 font-mono text-muted-foreground">{d.confirmationReference || '—'}</td>
+                                            <td className="py-1.5 text-muted-foreground">{d.notes || ''}</td>
+                                            <td className="py-1.5 text-right tabular-nums font-medium">{fmtMoney(d.amountCents)}</td>
+                                          </tr>
+                                        ))}
+                                        <tr className="font-semibold">
+                                          <td colSpan={3} className="py-1.5">Total Deposited</td>
+                                          <td className="py-1.5 text-right tabular-nums">{fmtMoney(row.amountPaidCents)}</td>
+                                        </tr>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                )}
                                 {row.remittance?.notes && (
-                                  <div className="mt-2 pt-2 border-t text-xs text-muted-foreground">
-                                    <strong>Accountant / payment notes:</strong> {row.remittance.notes}
+                                  <div className="pt-2 border-t text-xs text-muted-foreground">
+                                    <strong>Accountant / quarter notes:</strong> {row.remittance.notes}
                                   </div>
                                 )}
                               </td>
@@ -684,96 +852,295 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
         </CardContent>
       </Card>
 
-      {/* Payment Confirmation Dialog */}
-      <Dialog open={editingRow !== null} onOpenChange={(open) => { if (!open) setEditingRow(null); }}>
-        <DialogContent className="sm:max-w-lg" data-testid="dialog-tax-remittance">
+      {/* Deposits & Reconciliation Dialog */}
+      <Dialog
+        open={editingRow !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setEditingTarget(null);
+            setEditingDepositId(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-2xl max-h-[90vh] overflow-y-auto" data-testid="dialog-tax-remittance">
           <DialogHeader>
-            <DialogTitle>
-              {editingRow ? `Q${editingRow.quarter} ${year} — ${editingRow.shortName}` : 'Payment Confirmation'}
+            <DialogTitle className="flex items-center justify-between gap-2 pr-6">
+              <span>
+                {editingRow ? `Q${editingRow.quarter} ${year} — ${editingRow.shortName}` : 'Tax Deposits'}
+              </span>
+              {editingRow && <StatusBadge status={editingRow.status} />}
             </DialogTitle>
             <DialogDescription>
               {editingRow
-                ? `Reserved liability: ${fmtMoney(editingRow.totalReservedCents)} (${editingRow.formReference}). Record payment details from EFTPS, WA ESD, or your accountant.`
+                ? `Log individual EFTPS or agency deposits for ${editingRow.formReference}. Cumulative deposits automatically update this quarter's balance and Form 941 Line 13.`
                 : ''}
             </DialogDescription>
           </DialogHeader>
 
           {editingRow && (
-            <div className="space-y-4 py-1">
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <Label htmlFor="remit-status">Payment Status</Label>
-                  <Select value={formStatus} onValueChange={(v) => handleStatusChange(v as TaxRemittanceStatus)}>
-                    <SelectTrigger id="remit-status" data-testid="select-remit-status">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="unpaid">Unpaid</SelectItem>
-                      <SelectItem value="paid">Paid (submitted)</SelectItem>
-                      <SelectItem value="verified">Verified (reconciled)</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <Label htmlFor="remit-amount">Amount Paid ($)</Label>
-                    {editingRow.totalReservedCents > 0 && (
-                      <button
-                        type="button"
-                        className="text-[11px] text-primary underline underline-offset-2"
-                        onClick={() => setFormAmountDollars((editingRow.totalReservedCents / 100).toFixed(2))}
-                      >
-                        Match reserved
-                      </button>
-                    )}
+            <div className="space-y-5 py-1">
+              {/* Cumulative Reconciliation Strip */}
+              <div className="grid grid-cols-3 gap-3 rounded-md border bg-muted/30 p-3 text-xs">
+                <div>
+                  <div className="text-muted-foreground">Reserved Liability</div>
+                  <div className="text-sm font-semibold tabular-nums mt-0.5">
+                    {fmtMoney(editingRow.totalReservedCents)}
                   </div>
-                  <Input
-                    id="remit-amount"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={formAmountDollars}
-                    onChange={(e) => setFormAmountDollars(e.target.value)}
-                    data-testid="input-remit-amount"
-                  />
+                </div>
+                <div>
+                  <div className="text-muted-foreground">
+                    Cumulative Deposited ({editingRow.deposits.length})
+                  </div>
+                  <div className="text-sm font-semibold tabular-nums mt-0.5" data-testid="dialog-cumulative-paid">
+                    {fmtMoney(editingRow.amountPaidCents)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-muted-foreground">Remaining Balance</div>
+                  <div className="text-sm mt-0.5" data-testid="dialog-remaining-balance">
+                    <BalanceCell cents={editingRow.balanceCents} />
+                  </div>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <Label htmlFor="remit-date">Payment Date</Label>
-                  <Input
-                    id="remit-date"
-                    type="date"
-                    value={formPaymentDate}
-                    onChange={(e) => setFormPaymentDate(e.target.value)}
-                    data-testid="input-remit-date"
-                  />
+              {/* Recorded Deposits List */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  Recorded Deposits
+                </div>
+                {editingRow.deposits.length === 0 ? (
+                  <div className="rounded-md border border-dashed p-4 text-center text-xs text-muted-foreground">
+                    No individual deposits logged for this quarter yet. Add your first payment below.
+                  </div>
+                ) : (
+                  <div className="border rounded-md overflow-hidden">
+                    <table className="w-full text-xs">
+                      <thead className="bg-muted/50 text-muted-foreground border-b">
+                        <tr>
+                          <th className="py-1.5 px-2.5 text-left font-medium">Date</th>
+                          <th className="py-1.5 px-2.5 text-left font-medium">Reference</th>
+                          <th className="py-1.5 px-2.5 text-left font-medium">Notes</th>
+                          <th className="py-1.5 px-2.5 text-right font-medium">Amount</th>
+                          <th className="py-1.5 px-2 text-right font-medium w-16">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y">
+                        {editingRow.deposits.map(dep => {
+                          const isBeingEdited = editingDepositId === dep.id;
+                          return (
+                            <tr
+                              key={dep.id}
+                              className={isBeingEdited ? 'bg-primary/5' : undefined}
+                              data-testid={`row-deposit-${dep.id}`}
+                            >
+                              <td className="py-1.5 px-2.5 whitespace-nowrap font-medium">
+                                {fmtDate(dep.paymentDate)}
+                              </td>
+                              <td className="py-1.5 px-2.5 font-mono text-muted-foreground">
+                                {dep.confirmationReference || '—'}
+                              </td>
+                              <td className="py-1.5 px-2.5 text-muted-foreground max-w-[180px] truncate" title={dep.notes || ''}>
+                                {dep.notes || ''}
+                              </td>
+                              <td className="py-1.5 px-2.5 text-right tabular-nums font-semibold">
+                                {fmtMoney(dep.amountCents)}
+                              </td>
+                              <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => startEditDeposit(dep)}
+                                  className="inline-flex p-1 text-muted-foreground hover:text-foreground"
+                                  aria-label={`Edit deposit from ${dep.paymentDate}`}
+                                  data-testid={`btn-edit-deposit-${dep.id}`}
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={deleteDeposit.isPending}
+                                  onClick={() => deleteDeposit.mutate(dep.id)}
+                                  className="inline-flex p-1 text-muted-foreground hover:text-destructive"
+                                  aria-label={`Delete deposit from ${dep.paymentDate}`}
+                                  data-testid={`btn-delete-deposit-${dep.id}`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Add / Edit Deposit Form */}
+              <div className="rounded-md border p-3.5 space-y-3 bg-background">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-semibold">
+                    {editingDepositId ? 'Edit Deposit Entry' : 'Add Deposit Entry'}
+                  </div>
+                  {editingDepositId && (
+                    <button
+                      type="button"
+                      onClick={() => resetDepositForm(Math.max(0, editingRow.balanceCents))}
+                      className="text-xs text-muted-foreground hover:text-foreground inline-flex items-center gap-1"
+                    >
+                      <X className="h-3 w-3" />
+                      Cancel edit
+                    </button>
+                  )}
                 </div>
 
-                <div className="space-y-1.5">
-                  <Label htmlFor="remit-ref">Confirmation / EFTPS Ref #</Label>
-                  <Input
-                    id="remit-ref"
-                    placeholder="e.g. EFTPS-2026-0415-8821"
-                    value={formReference}
-                    onChange={(e) => setFormReference(e.target.value)}
-                    data-testid="input-remit-ref"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="deposit-date" className="text-xs">Deposit Date</Label>
+                    <Input
+                      id="deposit-date"
+                      type="date"
+                      value={depositDate}
+                      onChange={(e) => setDepositDate(e.target.value)}
+                      data-testid="input-deposit-date"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <Label htmlFor="deposit-amount" className="text-xs">Amount ($)</Label>
+                      {editingRow.balanceCents > 0 && !editingDepositId && (
+                        <button
+                          type="button"
+                          className="text-[11px] text-primary underline underline-offset-2"
+                          onClick={() => setDepositAmountDollars((editingRow.balanceCents / 100).toFixed(2))}
+                          data-testid="btn-fill-remaining"
+                        >
+                          Fill remaining
+                        </button>
+                      )}
+                    </div>
+                    <Input
+                      id="deposit-amount"
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      placeholder="0.00"
+                      value={depositAmountDollars}
+                      onChange={(e) => setDepositAmountDollars(e.target.value)}
+                      data-testid="input-deposit-amount"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <Label htmlFor="deposit-ref" className="text-xs">EFTPS / Agency Ref #</Label>
+                    <Input
+                      id="deposit-ref"
+                      placeholder="e.g. EFTPS-2026-0215"
+                      value={depositRef}
+                      onChange={(e) => setDepositRef(e.target.value)}
+                      data-testid="input-deposit-ref"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-3 sm:items-end">
+                  <div className="flex-1 space-y-1">
+                    <Label htmlFor="deposit-notes" className="text-xs">Deposit Notes (optional)</Label>
+                    <Input
+                      id="deposit-notes"
+                      placeholder="e.g. January monthly EFTPS deposit"
+                      value={depositNotes}
+                      onChange={(e) => setDepositNotes(e.target.value)}
+                      data-testid="input-deposit-notes"
+                    />
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={saveDeposit.isPending || deleteDeposit.isPending}
+                    onClick={() => saveDeposit.mutate()}
+                    data-testid="btn-deposit-save"
+                  >
+                    {saveDeposit.isPending ? (
+                      <Loader2 className="h-4 w-4 mr-1.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-4 w-4 mr-1" />
+                    )}
+                    {editingDepositId ? 'Update Deposit' : 'Add Deposit'}
+                  </Button>
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <Label htmlFor="remit-notes">Accountant / Payer Notes</Label>
-                <Textarea
-                  id="remit-notes"
-                  rows={3}
-                  placeholder="Optional notes (e.g. paid by CPA via EFTPS, verified against bank debit)..."
-                  value={formNotes}
-                  onChange={(e) => setFormNotes(e.target.value)}
-                  data-testid="input-remit-notes"
-                />
+              {/* Quarter Verification & Accountant Notes */}
+              <div className="rounded-md border p-3.5 space-y-3 bg-muted/20">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold">Quarter Reconciliation &amp; Verification</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      {editingRow.status === 'verified'
+                        ? 'Reconciled and verified against bank/accountant records.'
+                        : editingRow.status === 'paid'
+                          ? 'Cumulative deposits cover the reserved liability. Ready to mark verified.'
+                          : editingRow.status === 'partially_paid'
+                            ? `Remaining balance of ${fmtMoney(editingRow.balanceCents)} must be deposited before verifying.`
+                            : 'Log deposits above as payments are remitted.'}
+                    </div>
+                  </div>
+                  {editingRow.status === 'verified' ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={updateQuarterRemittance.isPending}
+                      onClick={() => updateQuarterRemittance.mutate({ status: 'paid' })}
+                      data-testid="btn-remit-unverify"
+                    >
+                      Remove Verification
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={
+                        updateQuarterRemittance.isPending ||
+                        editingRow.status !== 'paid'
+                      }
+                      onClick={() => updateQuarterRemittance.mutate({ status: 'verified' })}
+                      data-testid="btn-remit-verify"
+                    >
+                      <ShieldCheck className="h-4 w-4 mr-1.5" />
+                      Mark Verified
+                    </Button>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="remit-notes" className="text-xs">Accountant / Quarter Notes</Label>
+                  <div className="flex gap-2 items-start">
+                    <Textarea
+                      id="remit-notes"
+                      rows={2}
+                      placeholder="Optional quarter-level reconciliation notes (e.g. CPA reviewed Q1 EFTPS receipts)..."
+                      value={quarterNotes}
+                      onChange={(e) => setQuarterNotes(e.target.value)}
+                      data-testid="input-remit-notes"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={
+                        updateQuarterRemittance.isPending ||
+                        quarterNotes.trim() === (editingRow.remittance?.notes ?? '').trim()
+                      }
+                      onClick={() => updateQuarterRemittance.mutate({ notes: quarterNotes.trim() || null })}
+                      data-testid="btn-remit-save-notes"
+                    >
+                      Save Notes
+                    </Button>
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -786,28 +1153,24 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
                   variant="ghost"
                   size="sm"
                   className="text-destructive hover:text-destructive"
-                  disabled={deleteRemittance.isPending || saveRemittance.isPending}
+                  disabled={deleteRemittance.isPending || saveDeposit.isPending}
                   onClick={() => deleteRemittance.mutate(editingRow.remittance!.id)}
                   data-testid="btn-remit-delete"
                 >
                   <Trash2 className="h-4 w-4 mr-1" />
-                  Clear
+                  Clear All
                 </Button>
               )}
             </div>
-            <div className="flex gap-2">
-              <Button variant="outline" onClick={() => setEditingRow(null)}>
-                Cancel
-              </Button>
-              <Button
-                disabled={saveRemittance.isPending || deleteRemittance.isPending}
-                onClick={() => saveRemittance.mutate()}
-                data-testid="btn-remit-save"
-              >
-                {saveRemittance.isPending && <Loader2 className="h-4 w-4 mr-1.5 animate-spin" />}
-                Save Confirmation
-              </Button>
-            </div>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setEditingTarget(null);
+                setEditingDepositId(null);
+              }}
+            >
+              Done
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
