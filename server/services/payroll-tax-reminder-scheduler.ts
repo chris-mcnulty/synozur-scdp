@@ -49,6 +49,8 @@ export interface PayrollTaxReminderRunOptions {
   force?: boolean;
   /** Evaluate and return what would be sent without sending emails or logging audit rows. */
   dryRun?: boolean;
+  /** Explicitly record a scheduled_job_runs row even when tenantId is provided (e.g. tenant-admin Scheduled Jobs run). */
+  recordJobRun?: boolean;
   triggeredBy?: 'scheduled' | 'manual' | 'catchup';
   triggeredByUserId?: string;
 }
@@ -105,19 +107,23 @@ export interface PayrollTaxReminderDeps {
 
 let scheduledTask: cron.ScheduledTask | null = null;
 
-function getTodayEasternDate(): string {
-  // Format today's calendar date in America/New_York as YYYY-MM-DD so the
-  // 8:30 AM ET cron matches US tax filing dates cleanly.
+export function getEasternDateString(date: Date = new Date()): string {
+  // Format a calendar date in America/New_York as YYYY-MM-DD so the
+  // 8:30 AM ET cron and catch-up checks match US tax filing dates cleanly.
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/New_York',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  }).formatToParts(new Date());
+  }).formatToParts(date);
   const y = parts.find(p => p.type === 'year')?.value;
   const m = parts.find(p => p.type === 'month')?.value;
   const d = parts.find(p => p.type === 'day')?.value;
   return `${y}-${m}-${d}`;
+}
+
+function getTodayEasternDate(): string {
+  return getEasternDateString(new Date());
 }
 
 function defaultGetAppUrl(): string {
@@ -206,12 +212,12 @@ export async function runPayrollTaxReminders(
     outcomes: [],
   };
 
-  // Track system-wide scheduled runs in scheduled_job_runs (skip for dry runs or tenant-scoped API calls).
+  // Track system-wide scheduled runs (and explicit admin Scheduled Jobs runs) in scheduled_job_runs.
   let jobRunId: string | null = null;
-  if (!dryRun && !options.tenantId) {
+  if (!dryRun && (!options.tenantId || options.recordJobRun)) {
     try {
       const jobRun = await deps.createScheduledJobRun({
-        tenantId: null,
+        tenantId: options.tenantId ?? null,
         jobType: 'payroll_tax_reminder',
         status: 'running',
         triggeredBy,

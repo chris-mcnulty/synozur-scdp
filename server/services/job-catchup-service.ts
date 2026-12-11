@@ -1,4 +1,6 @@
 import { storage } from '../storage.js';
+import { getPriorCompletedQuarter } from './payroll-tax-requirements.js';
+import { getEasternDateString } from './payroll-tax-reminder-scheduler.js';
 
 interface CatchupResult {
   jobType: string;
@@ -54,6 +56,14 @@ export async function checkAndRunMissedJobs(): Promise<CatchupResult[]> {
         runJob: async () => {
           const { runWeeklyDigestsForAllTenants } = await import('./weekly-digest-scheduler.js');
           await runWeeklyDigestsForAllTenants('catchup');
+        }
+      },
+      {
+        jobType: 'payroll_tax_reminder',
+        getExpectedRun: getExpectedPayrollTaxReminderRun,
+        runJob: async () => {
+          const { runPayrollTaxReminders } = await import('./payroll-tax-reminder-scheduler.js');
+          await runPayrollTaxReminders({ triggeredBy: 'catchup' });
         }
       }
     ];
@@ -151,4 +161,48 @@ function getExpectedWeeklyDigestRun(now: Date, _jobType: string): Date | null {
   // Weekly digest: trigger catch-up if no successful run in the last 8 days
   const eightDaysAgo = new Date(now.getTime() - (8 * 24 * 60 * 60 * 1000));
   return eightDaysAgo;
+}
+
+function getEasternSlotUtc(year: number, month: number, day: number, hour: number, minute: number): Date {
+  const guess = new Date(Date.UTC(year, month - 1, day, hour, minute));
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).formatToParts(guess);
+  const gy = Number(parts.find(p => p.type === 'year')?.value);
+  const gm = Number(parts.find(p => p.type === 'month')?.value);
+  const gd = Number(parts.find(p => p.type === 'day')?.value);
+  const gh = Number(parts.find(p => p.type === 'hour')?.value) % 24;
+  const gmin = Number(parts.find(p => p.type === 'minute')?.value);
+  const offsetMs = guess.getTime() - Date.UTC(gy, gm - 1, gd, gh, gmin);
+  return new Date(Date.UTC(year, month - 1, day, hour, minute) + offsetMs);
+}
+
+/**
+ * Quarterly payroll tax reminders run daily at 08:30 AM America/New_York during
+ * the 14-day filing window ahead of Apr 30, Jul 31, Oct 31, and Jan 31.
+ * Outside the 14-day window, returns null so startup catch-up is skipped.
+ */
+export function getExpectedPayrollTaxReminderRun(now: Date, _jobType: string = 'payroll_tax_reminder'): Date | null {
+  const easternDate = getEasternDateString(now);
+  const target = getPriorCompletedQuarter(easternDate);
+  if (!target.stage) {
+    return null;
+  }
+
+  const [y, m, d] = easternDate.split('-').map(Number);
+  const todaySlot = getEasternSlotUtc(y, m, d, 8, 30);
+  const fiveMinBufferMs = 5 * 60 * 1000;
+
+  if (now.getTime() >= todaySlot.getTime() + fiveMinBufferMs) {
+    return todaySlot;
+  }
+
+  // Before today's 08:30 AM ET slot (plus 5-min buffer): check against yesterday's slot.
+  return new Date(todaySlot.getTime() - 24 * 60 * 60 * 1000);
 }

@@ -12,6 +12,7 @@ import {
   runPayrollTaxReminders,
   type PayrollTaxReminderDeps,
 } from "../server/services/payroll-tax-reminder-scheduler.js";
+import { getExpectedPayrollTaxReminderRun } from "../server/services/job-catchup-service.js";
 
 const sampleQ1RunItems: RawFinalizedRunItem[] = [
   {
@@ -304,5 +305,57 @@ describe("payroll tax reminders — scheduler orchestration & deduplication", ()
     expect(res.outcomes[0].stateUnpaidBalanceCents).toBe(27500);
     expect(sentEmails.length).toBe(0);
     expect(auditKeys.size).toBe(0);
+  });
+
+  it("records a tenant-scoped scheduled_job_runs row only when recordJobRun is enabled", async () => {
+    const first = makeMockDeps();
+    await runPayrollTaxReminders(
+      { asOfDate: "2026-04-16", tenantId: "tenant-1", triggeredBy: "manual", triggeredByUserId: "u-admin" },
+      first.deps,
+    );
+    expect(first.jobRuns.length).toBe(0);
+
+    const second = makeMockDeps();
+    await runPayrollTaxReminders(
+      {
+        asOfDate: "2026-04-16",
+        tenantId: "tenant-1",
+        recordJobRun: true,
+        triggeredBy: "manual",
+        triggeredByUserId: "u-admin",
+      },
+      second.deps,
+    );
+    expect(second.jobRuns.length).toBe(1);
+    expect(second.jobRuns[0].tenantId).toBe("tenant-1");
+    expect(second.jobRuns[0].jobType).toBe("payroll_tax_reminder");
+    expect(second.jobRuns[0].triggeredBy).toBe("manual");
+  });
+});
+
+describe("payroll tax reminders — missed-job catch-up window", () => {
+  it("returns null outside the 14-day filing window", () => {
+    // April 5, 2026 is 25 days before Apr 30 (outside window)
+    expect(getExpectedPayrollTaxReminderRun(new Date("2026-04-05T15:00:00Z"))).toBe(null);
+    // May 1, 2026 is after Apr 30 (outside window)
+    expect(getExpectedPayrollTaxReminderRun(new Date("2026-05-01T15:00:00Z"))).toBe(null);
+  });
+
+  it("returns today's 08:30 AM EDT slot after 08:35 AM EDT during Q1 filing window", () => {
+    // 2026-04-16 10:00 AM EDT = 14:00 UTC -> expects 08:30 AM EDT = 12:30 UTC
+    const expected = getExpectedPayrollTaxReminderRun(new Date("2026-04-16T14:00:00Z"));
+    expect(expected?.toISOString()).toBe("2026-04-16T12:30:00.000Z");
+  });
+
+  it("returns yesterday's 08:30 AM EDT slot before 08:35 AM EDT during Q1 filing window", () => {
+    // 2026-04-16 08:00 AM EDT = 12:00 UTC -> expects yesterday 08:30 AM EDT = 2026-04-15T12:30:00.000Z
+    const expected = getExpectedPayrollTaxReminderRun(new Date("2026-04-16T12:00:00Z"));
+    expect(expected?.toISOString()).toBe("2026-04-15T12:30:00.000Z");
+  });
+
+  it("handles EST (UTC-5) accurately during the Q4 January filing window", () => {
+    // 2027-01-20 10:00 AM EST = 15:00 UTC -> expects 08:30 AM EST = 13:30 UTC
+    const expected = getExpectedPayrollTaxReminderRun(new Date("2027-01-20T15:00:00Z"));
+    expect(expected?.toISOString()).toBe("2027-01-20T13:30:00.000Z");
   });
 });

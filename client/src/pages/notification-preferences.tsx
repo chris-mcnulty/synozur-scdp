@@ -78,6 +78,12 @@ const NOTIFICATION_TYPES = [
     category: "Projects",
   },
   {
+    value: "payroll_tax_reminder",
+    label: "Payroll Tax Reminders",
+    description: "Quarterly Federal and State payroll tax filing and deposit due-date reminders",
+    category: "Payroll",
+  },
+  {
     value: "ai_budget_alert",
     label: "AI Budget Alert",
     description: "When AI token usage reaches a configured threshold",
@@ -99,11 +105,12 @@ const DEFAULTS: Record<string, { inApp: boolean; email: boolean; teams: boolean 
   project_health_alert:     { inApp: true, email: false, teams: true  },
   raidd_overdue:            { inApp: true, email: false, teams: true  },
   status_report_due:        { inApp: true, email: false, teams: true  },
+  payroll_tax_reminder:     { inApp: true, email: true,  teams: false },
   ai_budget_alert:          { inApp: true, email: true,  teams: false },
   general:                  { inApp: true, email: false, teams: false },
 };
 
-const CATEGORIES = ["Expenses", "Projects", "Platform"];
+const CATEGORIES = ["Expenses", "Projects", "Payroll", "Platform"];
 
 const DAY_OPTIONS = [
   { value: "1", label: "Monday" },

@@ -10,7 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Clock, Play, CheckCircle, XCircle, AlertCircle, Loader2, Calendar, Mail, RefreshCw, History, GitBranch } from "lucide-react";
+import { Clock, Play, CheckCircle, XCircle, AlertCircle, Loader2, Calendar, Mail, RefreshCw, History, GitBranch, Landmark } from "lucide-react";
 import { format, formatDistanceToNow } from "date-fns";
 import { AdminReportSchedules } from "@/components/project/report-schedules";
 
@@ -35,6 +35,13 @@ interface ScheduledJobRun {
     projectsFailed?: number;
     totalCreated?: number;
     totalUpdated?: number;
+    taxYear?: number;
+    quarter?: number;
+    dueDate?: string;
+    stage?: string;
+    tenantsChecked?: number;
+    remindersSent?: number;
+    emailsSent?: number;
   } | null;
   errorMessage: string | null;
 }
@@ -76,6 +83,13 @@ const JOB_TYPES = [
     description: 'Sends personalised weekly digest emails to users with actionable items',
     icon: Mail,
     schedule: 'Weekly (Monday 8 AM per tenant timezone)'
+  },
+  {
+    id: 'payroll_tax_reminder',
+    name: 'Payroll Tax Due-Date Reminder',
+    description: 'Emails payroll admins about unpaid quarterly Federal and State tax balances ahead of filing deadlines',
+    icon: Landmark,
+    schedule: 'Daily at 8:30 AM ET (14-day pre-deadline window)'
   },
 ];
 
@@ -236,6 +250,30 @@ export default function ScheduledJobsPage() {
     },
   });
 
+  const runPayrollTaxRemindersMutation = useMutation({
+    mutationFn: async () => {
+      const response = await apiRequest('/api/admin/payroll-tax-reminders/run', { method: 'POST' });
+      return response;
+    },
+    onSuccess: (data) => {
+      toast({
+        title: "Payroll tax reminder check completed",
+        description: data.reason
+          ? data.reason
+          : `Sent: ${data.remindersSent} (${data.emailsSent} email${data.emailsSent === 1 ? '' : 's'}), Skipped: ${data.skipped}, Errors: ${data.errors}`,
+      });
+      queryClient.invalidateQueries({ queryKey: ['/api/admin/scheduled-jobs/runs'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/admin/scheduled-jobs/stats'] });
+    },
+    onError: (error: any) => {
+      toast({
+        title: "Failed to run payroll tax reminders",
+        description: error.message,
+        variant: "destructive",
+      });
+    },
+  });
+
   const cancelJobMutation = useMutation({
     mutationFn: async (jobId: string) => {
       const response = await apiRequest(`/api/admin/scheduled-jobs/${jobId}/cancel`, { method: 'POST' });
@@ -335,6 +373,8 @@ export default function ScheduledJobsPage() {
                   ? runTimeRemindersMutation.isPending
                   : job.id === 'weekly_digest'
                   ? runWeeklyDigestMutation.isPending
+                  : job.id === 'payroll_tax_reminder'
+                  ? runPayrollTaxRemindersMutation.isPending
                   : runPlannerSyncMutation.isPending;
 
                 const handleRunJob = () => {
@@ -346,6 +386,8 @@ export default function ScheduledJobsPage() {
                     runPlannerSyncMutation.mutate();
                   } else if (job.id === 'weekly_digest') {
                     runWeeklyDigestMutation.mutate();
+                  } else if (job.id === 'payroll_tax_reminder') {
+                    runPayrollTaxRemindersMutation.mutate();
                   }
                 };
 
@@ -567,6 +609,26 @@ export default function ScheduledJobsPage() {
                                       )}
                                       {run.resultSummary.projectsFailed !== undefined && run.resultSummary.projectsFailed > 0 && (
                                         <span className="text-red-600 ml-2">{run.resultSummary.projectsFailed} failed</span>
+                                      )}
+                                    </span>
+                                  ) : run.jobType === 'payroll_tax_reminder' ? (
+                                    <span>
+                                      {run.resultSummary.taxYear && run.resultSummary.quarter && (
+                                        <span className="text-muted-foreground mr-2">
+                                          {run.resultSummary.taxYear} Q{run.resultSummary.quarter}
+                                        </span>
+                                      )}
+                                      {run.resultSummary.remindersSent !== undefined && (
+                                        <span className="text-green-600">
+                                          {run.resultSummary.remindersSent} sent
+                                          {run.resultSummary.emailsSent !== undefined && ` (${run.resultSummary.emailsSent} email${run.resultSummary.emailsSent === 1 ? '' : 's'})`}
+                                        </span>
+                                      )}
+                                      {run.resultSummary.skipped !== undefined && run.resultSummary.skipped > 0 && (
+                                        <span className="text-muted-foreground ml-2">{run.resultSummary.skipped} skipped</span>
+                                      )}
+                                      {run.resultSummary.errors !== undefined && run.resultSummary.errors > 0 && (
+                                        <span className="text-red-600 ml-2">{run.resultSummary.errors} errors</span>
                                       )}
                                     </span>
                                   ) : (

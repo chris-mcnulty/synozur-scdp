@@ -203,6 +203,35 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps) {
     }
   });
 
+  // Quarterly payroll tax due-date reminder manual run (system-wide for platform admins, tenant-scoped for tenant admins)
+  app.post("/api/admin/payroll-tax-reminders/run", requireAuth, requireRole(["admin"]), async (req, res) => {
+    try {
+      const user = req.user as any;
+      const platformRole = user.platformRole;
+      const isPlatformAdmin = platformRole === 'global_admin' || platformRole === 'constellation_admin';
+      const activeTenantId = user.tenantId || user.primaryTenantId;
+      if (!isPlatformAdmin && !activeTenantId) {
+        return res.status(400).json({ message: "Tenant context required" });
+      }
+      const force = Boolean(req.body?.force);
+      const { runPayrollTaxReminders } = await import('../services/payroll-tax-reminder-scheduler.js');
+      const result = await runPayrollTaxReminders({
+        ...(isPlatformAdmin ? {} : { tenantId: activeTenantId, recordJobRun: true }),
+        force,
+        triggeredBy: 'manual',
+        triggeredByUserId: user.id,
+      });
+      res.json({
+        success: true,
+        message: result.reason || "Payroll tax reminder check completed",
+        ...result,
+      });
+    } catch (error: any) {
+      console.error("Error running payroll tax reminders:", error);
+      res.status(500).json({ message: "Failed to run payroll tax reminders" });
+    }
+  });
+
   // Scheduled Job Runs - get run history
   // Get job runs (tenant-scoped with platform admin bypass)
   app.get("/api/admin/scheduled-jobs/runs", requireAuth, requireRole(["admin"]), async (req, res) => {
