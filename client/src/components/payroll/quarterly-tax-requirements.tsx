@@ -143,6 +143,8 @@ interface Props {
   onYearChange: (year: string) => void;
   years: number[];
   initialQuarter?: string;
+  quarter?: string;
+  onQuarterChange?: (quarter: string) => void;
 }
 
 const PERIOD_OPTIONS = [
@@ -196,9 +198,21 @@ function BalanceCell({ cents }: { cents: number }) {
   return <span className="text-blue-700 dark:text-blue-400 font-semibold tabular-nums">{fmtMoney(cents)}</span>;
 }
 
-export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQuarter = 'all' }: Props) {
+export function QuarterlyTaxRequirements({
+  year,
+  onYearChange,
+  years,
+  initialQuarter = 'all',
+  quarter: controlledQuarter,
+  onQuarterChange,
+}: Props) {
   const { toast } = useToast();
-  const [quarterFilter, setQuarterFilter] = useState<string>(initialQuarter);
+  const [localQuarter, setLocalQuarter] = useState<string>(initialQuarter);
+  const quarterFilter = controlledQuarter ?? localQuarter;
+  const setQuarterFilter = (next: string) => {
+    setLocalQuarter(next);
+    onQuarterChange?.(next);
+  };
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [exporting, setExporting] = useState<'csv' | 'pdf' | null>(null);
 
@@ -229,7 +243,10 @@ export function QuarterlyTaxRequirements({ year, onYearChange, years, initialQua
 
   const invalidateTaxRequirements = () => {
     queryClient.invalidateQueries({
-      predicate: (q) => typeof q.queryKey[0] === 'string' && q.queryKey[0].startsWith('/api/payroll/tax-requirements'),
+      predicate: (q) =>
+        typeof q.queryKey[0] === 'string' &&
+        (q.queryKey[0].startsWith('/api/payroll/tax-requirements') ||
+          q.queryKey[0].startsWith('/api/payroll/tax-reminders')),
     });
   };
 

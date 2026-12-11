@@ -11,6 +11,7 @@ import {
   openAuthenticatedHtmlPreview,
 } from "@/lib/authenticated-download";
 import { QuarterlyTaxRequirements } from "@/components/payroll/quarterly-tax-requirements";
+import { TaxDeadlineBanner } from "@/components/payroll/tax-deadline-banner";
 
 const thisYear = new Date().getFullYear();
 const thisQuarter = Math.floor(new Date().getMonth() / 3) + 1;
@@ -33,6 +34,7 @@ export default function PayrollTaxForms() {
   const initialForm941Quarter = rawQuarterParam && ['1', '2', '3', '4'].includes(rawQuarterParam) ? rawQuarterParam : String(thisQuarter);
 
   const [requirementsYear, setRequirementsYear] = useState(initialYear);
+  const [requirementsQuarter, setRequirementsQuarter] = useState(initialQuarterFilter);
   const [form941Year, setForm941Year] = useState(initialYear);
   const [form941Quarter, setForm941Quarter] = useState(initialForm941Quarter);
   const [annualYear, setAnnualYear] = useState(initialYear);
@@ -81,12 +83,24 @@ export default function PayrollTaxForms() {
           </p>
         </div>
 
+        {/* Upcoming prior-quarter tax deadline status banner & manual reminder */}
+        <TaxDeadlineBanner
+          activeYear={requirementsYear}
+          activeQuarter={requirementsQuarter}
+          onJumpToQuarter={(targetYear, targetQuarter) => {
+            setRequirementsYear(targetYear);
+            setRequirementsQuarter(targetQuarter);
+          }}
+        />
+
         {/* Quarterly & YTD Federal/State Tax Requirements + Payment Confirmations */}
         <QuarterlyTaxRequirements
           year={requirementsYear}
           onYearChange={setRequirementsYear}
           years={YEARS}
           initialQuarter={initialQuarterFilter}
+          quarter={requirementsQuarter}
+          onQuarterChange={setRequirementsQuarter}
         />
 
         {/* 941 quarterly */}

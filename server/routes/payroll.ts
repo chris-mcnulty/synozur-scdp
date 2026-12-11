@@ -1202,6 +1202,11 @@ export function registerPayrollRoutes(app: Express, deps: PayrollRouteDeps) {
           balanceCents: r.balanceCents,
         })) ?? [],
         recipientCount: recipients.length,
+        recipients: recipients.map(r => ({
+          name: r.name,
+          email: r.email,
+          role: r.role,
+        })),
         lastSentAt: lastAudit?.occurredAt ? new Date(lastAudit.occurredAt).toISOString() : null,
         lastSentDetails: lastAudit?.details ?? null,
       });
