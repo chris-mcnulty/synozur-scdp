@@ -33,7 +33,8 @@
     "test:documentation": "tsx tests/documentation.browser.ts",
     "test:repository": "tsx tests/repository-policy.spec.ts",
     "test:background-jobs": "tsx tests/background-jobs.browser.ts",
-    "test:browser": "tsx tests/project-time-workbench.browser.ts && tsx tests/calendar-suggestions.browser.ts && tsx tests/time-grid-bucket.browser.ts && npm run test:background-jobs && npm run test:invoice-payment-ui && npm run test:estimate-intelligence-ui"
+    "test:payroll-tax-forms-ui": "tsx tests/payroll-tax-forms.browser.ts",
+    "test:browser": "tsx tests/project-time-workbench.browser.ts && tsx tests/calendar-suggestions.browser.ts && tsx tests/time-grid-bucket.browser.ts && npm run test:background-jobs && npm run test:invoice-payment-ui && npm run test:estimate-intelligence-ui && npm run test:payroll-tax-forms-ui"
   },
   "dependencies": {
     "@azure/msal-node": "^3.7.3",

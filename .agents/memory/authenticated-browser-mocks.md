@@ -26,3 +26,9 @@ Historical success messages are not evidence that the current mutation finished.
 **Why:** Repeated actions can leave identical success text in an audit/history view. A wait for that text can pass before the next write and refresh finish, making subsequent interactions race.
 
 **How to apply:** Synchronize browser tests to the current mutation response and its pending controls, rather than an older success string.
+
+Closing a Radix Select inside a Radix Dialog under Vite dev mode can trigger a blocking `<vite-error-overlay>` from Chromium's non-fatal `ResizeObserver loop` event, and synthetic DOM `.click()` on a Radix Select option can leave `body` pointer-events locked.
+
+**Why:** `@replit/vite-plugin-runtime-error-modal` turns `ErrorEvent`s with `event.error === null` into a `z-index: 99999` Shadow DOM overlay that is invisible to `document.body.innerText` and `pageerror`, silently intercepting subsequent Puppeteer clicks.
+
+**How to apply:** Use real Puppeteer element clicks (not synthetic `.click()`) for Radix Select options, wait until `document.elementFromPoint` hits the target before clicking after closing a dialog, and in `evaluateOnNewDocument` filter only `ResizeObserver loop` error events in capture phase while letting real errors propagate.
