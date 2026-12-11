@@ -11,7 +11,7 @@ import {
   payrollEmployees, payrollCompensation, payrollPaySchedules, payrollDeductions,
   payrollRuns, payrollRunItems, payrollGlAccounts, payrollGlMappings,
   payrollAuditLog, payrollTaxJurisdictions, payrollPtoBalances, payrollAchOriginator,
-  payrollReimbursementLines,
+  payrollReimbursementLines, payrollTaxRemittances,
   users, tenantUsers, timeEntries, expenses,
   type PayrollEmployee, type InsertPayrollEmployee,
   type PayrollCompensation, type InsertPayrollCompensation,
@@ -26,8 +26,15 @@ import {
   type PayrollPtoBalance,
   type PayrollAchOriginator, type InsertPayrollAchOriginator,
   type PayrollReimbursementLine,
+  type PayrollTaxRemittance, type PayrollTaxAgencyBucket, type PayrollTaxRemittanceStatus,
 } from "@shared/schema";
 import { computePayroll, type PayrollEngineInputs } from "../services/payroll-engine";
+import {
+  buildTaxRequirementsReport,
+  extractTaxBreakdownLines,
+  isAdditionalMedicareLabel,
+  type TaxRequirementsReport,
+} from "../services/payroll-tax-requirements";
 
 export const payrollStorage = {
   // ---- Audit ----
@@ -1053,6 +1060,7 @@ export const payrollStorage = {
   async scheduleBLiabilities(tenantId: string, startDate: string, endDate: string) {
     const rows = await db.select({
       payDate: payrollRuns.payDate,
+      runType: payrollRuns.runType,
       grossCents: payrollRunItems.grossCents,
       preTaxDeductionCents: payrollRunItems.preTaxDeductionCents,
       employeeTaxCents: payrollRunItems.employeeTaxCents,
@@ -1069,15 +1077,11 @@ export const payrollStorage = {
       ));
     const byDate = new Map<string, number>();
     for (const r of rows) {
-      const lines = ((r.breakdown as any)?.lines ?? []) as Array<{ label: string; amountCents: number }>;
-      const fed = lines.filter(l => l.label === 'Federal income tax').reduce((s, l) => s + Math.abs(l.amountCents), 0);
-      // FICA total = employee + employer halves.
-      const ssEe = lines.find(l => l.label === 'Social Security');
-      const ssEr = lines.find(l => l.label === 'Employer SS');
-      const mcEe = lines.find(l => l.label === 'Medicare');
-      const mcEr = lines.find(l => l.label === 'Employer Medicare');
-      const fica = [ssEe, ssEr, mcEe, mcEr].reduce((s, l) => s + Math.abs(l?.amountCents ?? 0), 0);
-      byDate.set(r.payDate, (byDate.get(r.payDate) ?? 0) + fed + fica);
+      const taxLines = extractTaxBreakdownLines(r.breakdown, r.runType);
+      const liability = taxLines
+        .filter(l => l.bucket === 'irs-941')
+        .reduce((s, l) => s + l.amountCents, 0);
+      byDate.set(r.payDate, (byDate.get(r.payDate) ?? 0) + liability);
     }
     return Array.from(byDate.entries())
       .sort(([a], [b]) => a.localeCompare(b))
@@ -1143,7 +1147,7 @@ export const payrollStorage = {
         .filter((l: any) => l.label === 'Medicare')
         .reduce((s: number, l: any) => s + Math.abs(l.amountCents), 0);
       const employeeAddlMc = lines
-        .filter((l: any) => l.label === 'Additional Medicare')
+        .filter((l: any) => typeof l.label === 'string' && isAdditionalMedicareLabel(l.label))
         .reduce((s: number, l: any) => s + Math.abs(l.amountCents), 0);
       const employerSs = lines.filter((l: any) => l.label === 'Employer SS').reduce((s: number, l: any) => s + l.amountCents, 0);
       const employerMc = lines.filter((l: any) => l.label === 'Employer Medicare').reduce((s: number, l: any) => s + l.amountCents, 0);
@@ -1219,6 +1223,176 @@ export const payrollStorage = {
       w2Employees: employees.filter(e => e.employeeType === 'w2'),
       form1099Recipients: employees.filter(e => e.employeeType === '1099'),
     };
+  },
+
+  // ---- Quarterly tax remittances & requirements reconciliation ----
+  async listTaxRemittances(tenantId: string, taxYear: number, quarter?: number): Promise<PayrollTaxRemittance[]> {
+    const conds = [
+      eq(payrollTaxRemittances.tenantId, tenantId),
+      eq(payrollTaxRemittances.taxYear, taxYear),
+    ];
+    if (quarter !== undefined) {
+      conds.push(eq(payrollTaxRemittances.quarter, quarter));
+    }
+    return db.select().from(payrollTaxRemittances)
+      .where(and(...conds))
+      .orderBy(payrollTaxRemittances.quarter, payrollTaxRemittances.agencyBucket);
+  },
+
+  async getTaxRemittance(
+    tenantId: string,
+    taxYear: number,
+    quarter: number,
+    agencyBucket: PayrollTaxAgencyBucket,
+  ): Promise<PayrollTaxRemittance | undefined> {
+    const [row] = await db.select().from(payrollTaxRemittances)
+      .where(and(
+        eq(payrollTaxRemittances.tenantId, tenantId),
+        eq(payrollTaxRemittances.taxYear, taxYear),
+        eq(payrollTaxRemittances.quarter, quarter),
+        eq(payrollTaxRemittances.agencyBucket, agencyBucket),
+      ));
+    return row;
+  },
+
+  async getTaxRemittanceById(tenantId: string, id: string): Promise<PayrollTaxRemittance | undefined> {
+    const [row] = await db.select().from(payrollTaxRemittances)
+      .where(and(
+        eq(payrollTaxRemittances.tenantId, tenantId),
+        eq(payrollTaxRemittances.id, id),
+      ));
+    return row;
+  },
+
+  async upsertTaxRemittance(
+    tenantId: string,
+    data: {
+      taxYear: number;
+      quarter: number;
+      agencyBucket: PayrollTaxAgencyBucket;
+      status: PayrollTaxRemittanceStatus;
+      amountPaidCents: number;
+      paymentDate?: string | null;
+      confirmationReference?: string | null;
+      notes?: string | null;
+    },
+    actorUserId: string,
+  ): Promise<PayrollTaxRemittance> {
+    const existing = await this.getTaxRemittance(tenantId, data.taxYear, data.quarter, data.agencyBucket);
+    const now = new Date();
+    const isVerified = data.status === 'verified';
+    if (existing) {
+      const verifiedBy = isVerified ? (existing.verifiedBy ?? actorUserId) : null;
+      const verifiedAt = isVerified ? (existing.verifiedAt ?? now) : null;
+      const [row] = await db.update(payrollTaxRemittances)
+        .set({
+          status: data.status,
+          amountPaidCents: data.amountPaidCents,
+          paymentDate: data.paymentDate ?? null,
+          confirmationReference: data.confirmationReference ?? null,
+          notes: data.notes ?? null,
+          recordedBy: actorUserId,
+          verifiedBy,
+          verifiedAt,
+          updatedAt: now,
+        })
+        .where(and(eq(payrollTaxRemittances.tenantId, tenantId), eq(payrollTaxRemittances.id, existing.id)))
+        .returning();
+      return row;
+    }
+    const [row] = await db.insert(payrollTaxRemittances)
+      .values({
+        tenantId,
+        taxYear: data.taxYear,
+        quarter: data.quarter,
+        agencyBucket: data.agencyBucket,
+        status: data.status,
+        amountPaidCents: data.amountPaidCents,
+        paymentDate: data.paymentDate ?? null,
+        confirmationReference: data.confirmationReference ?? null,
+        notes: data.notes ?? null,
+        recordedBy: actorUserId,
+        verifiedBy: isVerified ? actorUserId : null,
+        verifiedAt: isVerified ? now : null,
+      })
+      .returning();
+    return row;
+  },
+
+  async updateTaxRemittance(
+    tenantId: string,
+    id: string,
+    data: Partial<{
+      status: PayrollTaxRemittanceStatus;
+      amountPaidCents: number;
+      paymentDate: string | null;
+      confirmationReference: string | null;
+      notes: string | null;
+    }>,
+    actorUserId: string,
+  ): Promise<PayrollTaxRemittance | undefined> {
+    const existing = await this.getTaxRemittanceById(tenantId, id);
+    if (!existing) return undefined;
+    const nextStatus = data.status ?? (existing.status as PayrollTaxRemittanceStatus);
+    const now = new Date();
+    const isVerified = nextStatus === 'verified';
+    const [row] = await db.update(payrollTaxRemittances)
+      .set({
+        ...(data.status !== undefined ? { status: data.status } : {}),
+        ...(data.amountPaidCents !== undefined ? { amountPaidCents: data.amountPaidCents } : {}),
+        ...(data.paymentDate !== undefined ? { paymentDate: data.paymentDate } : {}),
+        ...(data.confirmationReference !== undefined ? { confirmationReference: data.confirmationReference } : {}),
+        ...(data.notes !== undefined ? { notes: data.notes } : {}),
+        recordedBy: actorUserId,
+        verifiedBy: isVerified ? (existing.verifiedBy ?? actorUserId) : null,
+        verifiedAt: isVerified ? (existing.verifiedAt ?? now) : null,
+        updatedAt: now,
+      })
+      .where(and(eq(payrollTaxRemittances.tenantId, tenantId), eq(payrollTaxRemittances.id, id)))
+      .returning();
+    return row;
+  },
+
+  async deleteTaxRemittance(tenantId: string, id: string): Promise<PayrollTaxRemittance | undefined> {
+    const [row] = await db.delete(payrollTaxRemittances)
+      .where(and(eq(payrollTaxRemittances.tenantId, tenantId), eq(payrollTaxRemittances.id, id)))
+      .returning();
+    return row;
+  },
+
+  async getTaxRequirements(tenantId: string, year: number, quarter: number | null): Promise<TaxRequirementsReport> {
+    const yearStart = `${year}-01-01`;
+    const yearEnd = `${year}-12-31`;
+    const [runItems, remittances] = await Promise.all([
+      db.select({
+        runId: payrollRuns.id,
+        payDate: payrollRuns.payDate,
+        periodStart: payrollRuns.periodStart,
+        periodEnd: payrollRuns.periodEnd,
+        runType: payrollRuns.runType,
+        employeeId: payrollRunItems.employeeId,
+        employeeType: payrollEmployees.employeeType,
+        grossCents: payrollRunItems.grossCents,
+        breakdown: payrollRunItems.breakdown,
+      })
+        .from(payrollRunItems)
+        .innerJoin(payrollRuns, eq(payrollRunItems.runId, payrollRuns.id))
+        .innerJoin(payrollEmployees, eq(payrollRunItems.employeeId, payrollEmployees.id))
+        .where(and(
+          eq(payrollRunItems.tenantId, tenantId),
+          eq(payrollRuns.status, 'finalized'),
+          gte(payrollRuns.payDate, yearStart),
+          lte(payrollRuns.payDate, yearEnd),
+        )),
+      this.listTaxRemittances(tenantId, year),
+    ]);
+
+    return buildTaxRequirementsReport({
+      year,
+      quarter,
+      runItems,
+      remittances,
+    });
   },
 
   // ---- PTO accrual on finalize ----

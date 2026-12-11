@@ -1,7 +1,7 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
 
 // Store session ID in memory
-let sessionId: string | null = localStorage.getItem('sessionId');
+let sessionId: string | null = typeof localStorage !== 'undefined' ? localStorage.getItem('sessionId') : null;
 
 export const setSessionId = (id: string | null) => {
   sessionId = id;

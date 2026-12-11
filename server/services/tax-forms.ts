@@ -104,6 +104,9 @@ export function render941Html(opts: {
   w2EmployeeCount: number;
   additionalMedicareTaxCents?: number;
   scheduleB?: ScheduleBDay[];
+  recordedDepositsCents?: number | null;
+  remittanceStatus?: 'unpaid' | 'paid' | 'verified' | null;
+  confirmationReference?: string | null;
 }): string {
   const { tenantName, ein, quarter, year, totals, w2EmployeeCount, scheduleB } = opts;
   // Form 941 line items (simplified mapping):
@@ -111,14 +114,23 @@ export function render941Html(opts: {
   //   3  Federal income tax withheld = fedIncomeTaxWithheldCents
   //   5a Taxable SS wages            * 12.4% (employee + employer combined)
   //   5c Taxable Medicare wages      * 2.9%
-  //   6  Total taxes before adjust.  = 3 + 5a + 5c
+  //   5d Additional Medicare tax     = additionalMedicareTaxCents (0.9% above threshold)
+  //   6  Total taxes before adjust.  = 3 + 5a + 5c + 5d
   //   10 Total taxes after adjust.   = line 6 (no adjustments modeled)
   //   12 Total taxes after credits   = line 10
-  //   13 Total deposits              = same as line 12 (assume fully paid)
+  //   13 Total deposits              = recorded quarterly Federal 941 deposits when logged,
+  //                                    otherwise falls back to assumed full payment
   const ssTaxTotal = Math.round(totals.ssWagesCents * 0.124);
   const medicareTaxTotal = Math.round(totals.medicareWagesCents * 0.029);
   const additionalMedicareTax = opts.additionalMedicareTaxCents ?? 0;
   const totalTaxes = totals.fedIncomeTaxWithheldCents + ssTaxTotal + medicareTaxTotal + additionalMedicareTax;
+  const hasRecordedDeposits = opts.recordedDepositsCents !== undefined && opts.recordedDepositsCents !== null;
+  const depositsCents = hasRecordedDeposits ? opts.recordedDepositsCents! : totalTaxes;
+  const balanceDueCents = Math.max(0, totalTaxes - depositsCents);
+  const overpaymentCents = Math.max(0, depositsCents - totalTaxes);
+  const depositNote = hasRecordedDeposits
+    ? `recorded${opts.remittanceStatus === 'verified' ? ' — verified' : ''}${opts.confirmationReference ? `, ref ${htmlEsc(opts.confirmationReference)}` : ''}`
+    : 'assumed — no payment logged';
 
   const safeTenant = htmlEsc(tenantName);
   const safeEin = ein ? htmlEsc(ein) : '';
@@ -126,7 +138,7 @@ export function render941Html(opts: {
 <html><head><meta charset="utf-8"><title>Form 941 ${year} Q${quarter} — ${safeTenant}</title>
 <style>
   @page { size: letter; margin: 0.5in; }
-  body { font-family: 'Avenir Next LT Pro'; font-size: 11pt; color: #111; }
+  body { font-family: 'Avenir Next LT Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 11pt; color: #111; }
   h1 { font-size: 16pt; margin: 0 0 4px; }
   .meta { color: #666; margin-bottom: 18px; font-size: 9.5pt; }
   table.lines { border-collapse: collapse; width: 100%; margin-top: 12px; }
@@ -149,10 +161,13 @@ export function render941Html(opts: {
     <tr><td>3</td><td>Federal income tax withheld</td><td class="num">$${usd(totals.fedIncomeTaxWithheldCents)}</td></tr>
     <tr><td>5a</td><td>Taxable Social Security wages × 12.4%</td><td class="num">$${usd(ssTaxTotal)}</td></tr>
     <tr><td>5c</td><td>Taxable Medicare wages × 2.9%</td><td class="num">$${usd(medicareTaxTotal)}</td></tr>
+    ${additionalMedicareTax > 0 ? `<tr><td>5d</td><td>Additional Medicare Tax withholding (0.9%)</td><td class="num">$${usd(additionalMedicareTax)}</td></tr>` : ''}
     <tr class="totals"><td>6</td><td>Total taxes before adjustments</td><td class="num">$${usd(totalTaxes)}</td></tr>
     <tr class="totals"><td>10</td><td>Total taxes after adjustments</td><td class="num">$${usd(totalTaxes)}</td></tr>
     <tr class="totals"><td>12</td><td>Total taxes after credits</td><td class="num">$${usd(totalTaxes)}</td></tr>
-    <tr><td>13</td><td>Total deposits this quarter (assumed)</td><td class="num">$${usd(totalTaxes)}</td></tr>
+    <tr><td>13</td><td>Total deposits this quarter (${depositNote})</td><td class="num">$${usd(depositsCents)}</td></tr>
+    ${hasRecordedDeposits && balanceDueCents > 0 ? `<tr class="totals"><td>14</td><td>Balance due</td><td class="num">$${usd(balanceDueCents)}</td></tr>` : ''}
+    ${hasRecordedDeposits && overpaymentCents > 0 ? `<tr class="totals"><td>15</td><td>Overpayment</td><td class="num">$${usd(overpaymentCents)}</td></tr>` : ''}
   </table>
 
   ${scheduleB && scheduleB.length > 0 ? `

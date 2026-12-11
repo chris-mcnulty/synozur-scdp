@@ -18,10 +18,15 @@ import {
   insertPayrollPayScheduleSchema, insertPayrollDeductionSchema,
   insertPayrollRunSchema, insertPayrollTaxJurisdictionSchema,
   insertPayrollGlAccountSchema, insertPayrollAchOriginatorSchema,
+  payrollTaxAgencyBucketEnum, payrollTaxRemittanceStatusEnum,
 } from "@shared/schema";
 import { buildNachaFile, type NachaEntry } from "../services/nacha";
 import { encryptString, decryptString, maskLast4 } from "../services/crypto";
 import { render941Html, renderW2Csv, renderW3Csv, render1099NecCsv } from "../services/tax-forms";
+import {
+  renderTaxRequirementsCsv,
+  renderTaxRequirementsHtml,
+} from "../services/payroll-tax-requirements";
 import {
   buildEfw2File, buildFire1099NecFile,
   type Efw2Employee, type FirePayee,
@@ -788,15 +793,30 @@ export function registerPayrollRoutes(app: Express, deps: PayrollRouteDeps) {
       const lastDay = new Date(Date.UTC(q.year, endMonth, 0)).getUTCDate();
       const startDate = `${q.year}-${String(startMonth).padStart(2, '0')}-01`;
       const endDate = `${q.year}-${String(endMonth).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
-      const totals = await payrollStorage.taxTotals(tenantId, startDate, endDate);
-      const scheduleB = await payrollStorage.scheduleBLiabilities(tenantId, startDate, endDate);
+      const [totals, scheduleB, remittance, achOrig] = await Promise.all([
+        payrollStorage.taxTotals(tenantId, startDate, endDate),
+        payrollStorage.scheduleBLiabilities(tenantId, startDate, endDate),
+        payrollStorage.getTaxRemittance(tenantId, q.year, q.quarter, 'irs-941'),
+        payrollStorage.getAchOriginator(tenantId),
+      ]);
+      const additionalMedicareTaxCents = totals.w2Employees.reduce(
+        (s: number, e: any) => s + (e.additionalMedicareTaxCents ?? 0),
+        0,
+      );
+      const hasLoggedPayment = Boolean(
+        remittance && (remittance.status === 'paid' || remittance.status === 'verified' || remittance.amountPaidCents > 0),
+      );
       const html = render941Html({
-        tenantName: (req.user as any)?.tenantName ?? 'Employer',
-        ein: (req.query.ein as string) || undefined,
+        tenantName: achOrig?.companyName || (req.user as any)?.tenantName || 'Employer',
+        ein: (req.query.ein as string) || achOrig?.companyId || undefined,
         year: q.year, quarter: q.quarter,
         totals: totals.totals,
         w2EmployeeCount: totals.w2Employees.length,
+        additionalMedicareTaxCents,
         scheduleB,
+        recordedDepositsCents: hasLoggedPayment ? remittance!.amountPaidCents : null,
+        remittanceStatus: hasLoggedPayment ? (remittance!.status as any) : null,
+        confirmationReference: hasLoggedPayment ? remittance!.confirmationReference : null,
       });
       if (q.format === 'pdf') {
         const pdf = await htmlToPdf(html, {
@@ -820,7 +840,7 @@ export function registerPayrollRoutes(app: Express, deps: PayrollRouteDeps) {
       const tenantId = tenantOf(req);
       const year = Number(req.query.year ?? new Date().getUTCFullYear());
       const totals = await payrollStorage.taxTotals(tenantId, `${year}-01-01`, `${year}-12-31`);
-      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="w2-${year}.csv"`);
       res.send(renderW2Csv(totals as any));
     } catch (e: any) { res.status(400).json({ message: e.message }); }
@@ -831,7 +851,7 @@ export function registerPayrollRoutes(app: Express, deps: PayrollRouteDeps) {
       const tenantId = tenantOf(req);
       const year = Number(req.query.year ?? new Date().getUTCFullYear());
       const totals = await payrollStorage.taxTotals(tenantId, `${year}-01-01`, `${year}-12-31`);
-      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="w3-${year}.csv"`);
       res.send(renderW3Csv(totals as any));
     } catch (e: any) { res.status(400).json({ message: e.message }); }
@@ -842,9 +862,171 @@ export function registerPayrollRoutes(app: Express, deps: PayrollRouteDeps) {
       const tenantId = tenantOf(req);
       const year = Number(req.query.year ?? new Date().getUTCFullYear());
       const totals = await payrollStorage.taxTotals(tenantId, `${year}-01-01`, `${year}-12-31`);
-      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="1099-nec-${year}.csv"`);
       res.send(render1099NecCsv(totals as any));
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  // ---- Quarterly & YTD Federal/State tax requirements & accountant exports ----
+  const parseQuarterParam = (raw: unknown): number | null => {
+    if (raw === undefined || raw === null || raw === '' || raw === 'all') return null;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1 || n > 4) {
+      throw new Error('quarter must be 1, 2, 3, 4, or "all"');
+    }
+    return n;
+  };
+
+  app.get('/api/payroll/tax-requirements', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const year = z.coerce.number().int().min(2000).max(2100).parse(req.query.year ?? new Date().getUTCFullYear());
+      const quarter = parseQuarterParam(req.query.quarter);
+      const report = await payrollStorage.getTaxRequirements(tenantId, year, quarter);
+      res.json(report);
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  app.get('/api/payroll/tax-requirements/export', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const year = z.coerce.number().int().min(2000).max(2100).parse(req.query.year ?? new Date().getUTCFullYear());
+      const quarter = parseQuarterParam(req.query.quarter);
+      const format = z.enum(['csv', 'pdf']).default('csv').parse(req.query.format ?? 'csv');
+      const [report, achOrig] = await Promise.all([
+        payrollStorage.getTaxRequirements(tenantId, year, quarter),
+        payrollStorage.getAchOriginator(tenantId),
+      ]);
+      const tenantName = achOrig?.companyName || (req.user as any)?.tenantName || 'Employer';
+      const quarterTag = quarter ? `Q${quarter}` : 'YTD';
+
+      if (format === 'pdf') {
+        const html = renderTaxRequirementsHtml(report, {
+          tenantName,
+          ein: achOrig?.companyId || undefined,
+        });
+        const pdf = await htmlToPdf(html, {
+          format: 'Letter',
+          margin: { top: '0.45in', right: '0.45in', bottom: '0.45in', left: '0.45in' },
+        });
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="payroll-tax-requirements-${year}-${quarterTag}.pdf"`,
+        );
+        return res.send(pdf);
+      }
+
+      const csv = renderTaxRequirementsCsv(report, { tenantName });
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="payroll-tax-requirements-${year}-${quarterTag}.csv"`,
+      );
+      return res.send(csv);
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  // ---- Quarterly tax payment confirmations (remittances) ----
+  const remittanceUpsertBody = z.object({
+    taxYear: z.coerce.number().int().min(2000).max(2100),
+    quarter: z.coerce.number().int().min(1).max(4),
+    agencyBucket: payrollTaxAgencyBucketEnum,
+    status: payrollTaxRemittanceStatusEnum.default('unpaid'),
+    amountPaidCents: z.coerce.number().int().min(0).default(0),
+    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+    confirmationReference: z.string().max(128).nullable().optional(),
+    notes: z.string().max(2000).nullable().optional(),
+  });
+
+  const remittancePatchBody = z.object({
+    status: payrollTaxRemittanceStatusEnum.optional(),
+    amountPaidCents: z.coerce.number().int().min(0).optional(),
+    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+    confirmationReference: z.string().max(128).nullable().optional(),
+    notes: z.string().max(2000).nullable().optional(),
+  });
+
+  app.get('/api/payroll/tax-remittances', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const year = z.coerce.number().int().min(2000).max(2100).parse(req.query.year ?? new Date().getUTCFullYear());
+      const quarter = req.query.quarter !== undefined && req.query.quarter !== '' && req.query.quarter !== 'all'
+        ? z.coerce.number().int().min(1).max(4).parse(req.query.quarter)
+        : undefined;
+      const rows = await payrollStorage.listTaxRemittances(tenantId, year, quarter);
+      res.json(rows);
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  app.post('/api/payroll/tax-remittances', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const actorId = (req.user as any)?.id;
+      const body = remittanceUpsertBody.parse(req.body);
+      const row = await payrollStorage.upsertTaxRemittance(tenantId, body, actorId);
+      await payrollStorage.appendAudit({
+        tenantId,
+        actorUserId: actorId,
+        action: 'tax_remittance.upsert',
+        entityType: 'payroll_tax_remittance',
+        entityId: row.id,
+        details: {
+          taxYear: row.taxYear,
+          quarter: row.quarter,
+          agencyBucket: row.agencyBucket,
+          status: row.status,
+          amountPaidCents: row.amountPaidCents,
+          paymentDate: row.paymentDate,
+          confirmationReference: row.confirmationReference,
+        },
+        ipAddress: req.ip,
+      });
+      res.json(row);
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  app.patch('/api/payroll/tax-remittances/:id', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const actorId = (req.user as any)?.id;
+      const body = remittancePatchBody.parse(req.body);
+      const row = await payrollStorage.updateTaxRemittance(tenantId, req.params.id, body, actorId);
+      if (!row) return res.status(404).json({ message: 'Tax remittance not found' });
+      await payrollStorage.appendAudit({
+        tenantId,
+        actorUserId: actorId,
+        action: 'tax_remittance.update',
+        entityType: 'payroll_tax_remittance',
+        entityId: row.id,
+        details: body,
+        ipAddress: req.ip,
+      });
+      res.json(row);
+    } catch (e: any) { res.status(400).json({ message: e.message }); }
+  });
+
+  app.delete('/api/payroll/tax-remittances/:id', requireAuth, PM, async (req, res) => {
+    try {
+      const tenantId = tenantOf(req);
+      const actorId = (req.user as any)?.id;
+      const deleted = await payrollStorage.deleteTaxRemittance(tenantId, req.params.id);
+      if (!deleted) return res.status(404).json({ message: 'Tax remittance not found' });
+      await payrollStorage.appendAudit({
+        tenantId,
+        actorUserId: actorId,
+        action: 'tax_remittance.delete',
+        entityType: 'payroll_tax_remittance',
+        entityId: deleted.id,
+        details: {
+          taxYear: deleted.taxYear,
+          quarter: deleted.quarter,
+          agencyBucket: deleted.agencyBucket,
+        },
+        ipAddress: req.ip,
+      });
+      res.json({ ok: true, id: deleted.id });
     } catch (e: any) { res.status(400).json({ message: e.message }); }
   });
 

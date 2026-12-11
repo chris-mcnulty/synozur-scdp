@@ -4,7 +4,13 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Download, ExternalLink } from "lucide-react";
+import { Download, ExternalLink, Loader2 } from "lucide-react";
+import { useToast } from "@/hooks/use-toast";
+import {
+  downloadAuthenticatedFile,
+  openAuthenticatedHtmlPreview,
+} from "@/lib/authenticated-download";
+import { QuarterlyTaxRequirements } from "@/components/payroll/quarterly-tax-requirements";
 
 const thisYear = new Date().getFullYear();
 const thisQuarter = Math.floor(new Date().getMonth() / 3) + 1;
@@ -17,20 +23,62 @@ function quarterLabel(q: number) {
 }
 
 export default function PayrollTaxForms() {
+  const { toast } = useToast();
+  const [requirementsYear, setRequirementsYear] = useState(String(thisYear));
   const [form941Year, setForm941Year] = useState(String(thisYear));
   const [form941Quarter, setForm941Quarter] = useState(String(thisQuarter));
   const [annualYear, setAnnualYear] = useState(String(thisYear));
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const handleDownload = async (key: string, url: string, fallbackFilename: string) => {
+    setBusyAction(key);
+    try {
+      const { filename } = await downloadAuthenticatedFile(url, fallbackFilename);
+      toast({ title: `Downloaded ${filename}` });
+    } catch (err: any) {
+      toast({
+        title: 'Download failed',
+        description: err?.message || 'Unable to download tax form.',
+        variant: 'destructive',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handlePreview941 = async () => {
+    setBusyAction('941-html');
+    try {
+      await openAuthenticatedHtmlPreview(
+        `/api/payroll/tax-forms/941?year=${form941Year}&quarter=${form941Quarter}`,
+      );
+    } catch (err: any) {
+      toast({
+        title: 'Preview failed',
+        description: err?.message || 'Unable to open Form 941 preview.',
+        variant: 'destructive',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   return (
     <Layout>
-      <div className="p-6 space-y-6 max-w-4xl">
+      <div className="p-6 space-y-6 max-w-6xl">
         <div>
-          <h1 className="text-2xl font-semibold">Tax forms</h1>
-          <p className="text-sm text-muted-foreground max-w-2xl">
-            Download quarterly and annual tax forms. These are generated from your finalized payroll run data.
-            Verify the output against SSA AccuWage (W-2) and IRS FIRE-test (1099) before submitting any electronic filing.
+          <h1 className="text-2xl font-semibold">Tax forms &amp; remittances</h1>
+          <p className="text-sm text-muted-foreground max-w-3xl">
+            Export quarterly Federal and State tax requirements for your accountant, confirm tax payments, and download quarterly and annual tax forms generated from your finalized payroll runs.
           </p>
         </div>
+
+        {/* Quarterly & YTD Federal/State Tax Requirements + Payment Confirmations */}
+        <QuarterlyTaxRequirements
+          year={requirementsYear}
+          onYearChange={setRequirementsYear}
+          years={YEARS}
+        />
 
         {/* 941 quarterly */}
         <Card>
@@ -38,6 +86,7 @@ export default function PayrollTaxForms() {
             <CardTitle>Form 941 — Employer's Quarterly Federal Tax Return</CardTitle>
             <p className="text-xs text-muted-foreground mt-1">
               Summarises wages paid, federal income tax withheld, and Social Security / Medicare taxes for the quarter.
+              Line 13 automatically reflects recorded IRS 941 deposits for the selected quarter.
               Due by the last day of the month following each quarter end (April 30, July 31, Oct 31, Jan 31).
             </p>
           </CardHeader>
@@ -58,21 +107,31 @@ export default function PayrollTaxForms() {
                 </Select>
               </div>
               <div className="flex gap-2">
-                <a
-                  href={`/api/payroll/tax-forms/941?year=${form941Year}&quarter=${form941Quarter}`}
-                  target="_blank"
-                  rel="noreferrer"
+                <Button
+                  variant="outline"
+                  disabled={busyAction !== null}
+                  onClick={handlePreview941}
                   data-testid="link-941-html"
                 >
-                  <Button variant="outline"><ExternalLink className="h-4 w-4 mr-2" />View in browser</Button>
-                </a>
-                <a
-                  href={`/api/payroll/tax-forms/941?year=${form941Year}&quarter=${form941Quarter}&format=pdf`}
-                  download
+                  {busyAction === '941-html'
+                    ? <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    : <ExternalLink className="h-4 w-4 mr-2" />}
+                  View in browser
+                </Button>
+                <Button
+                  disabled={busyAction !== null}
+                  onClick={() => handleDownload(
+                    '941-pdf',
+                    `/api/payroll/tax-forms/941?year=${form941Year}&quarter=${form941Quarter}&format=pdf`,
+                    `941-${form941Year}-Q${form941Quarter}.pdf`,
+                  )}
                   data-testid="link-941-pdf"
                 >
-                  <Button><Download className="h-4 w-4 mr-2" />Download PDF</Button>
-                </a>
+                  {busyAction === '941-pdf'
+                    ? <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    : <Download className="h-4 w-4 mr-2" />}
+                  Download PDF
+                </Button>
               </div>
             </div>
           </CardContent>
@@ -81,7 +140,7 @@ export default function PayrollTaxForms() {
         {/* W-2 / W-3 annual */}
         <Card>
           <CardHeader>
-            <CardTitle>Forms W-2 & W-3 — Annual wage statements (W-2 employees)</CardTitle>
+            <CardTitle>Forms W-2 &amp; W-3 — Annual wage statements (W-2 employees)</CardTitle>
             <p className="text-xs text-muted-foreground mt-1">
               W-2 lists each employee's annual wages and withholding. W-3 is the transmittal summary sent to the SSA alongside the W-2 copies.
               Due to employees and SSA by January 31 of the following year.
@@ -97,12 +156,36 @@ export default function PayrollTaxForms() {
                 </Select>
               </div>
               <div className="flex gap-2">
-                <a href={`/api/payroll/tax-forms/w2?year=${annualYear}`} download data-testid="link-w2-csv">
-                  <Button variant="outline"><Download className="h-4 w-4 mr-2" />W-2 CSV</Button>
-                </a>
-                <a href={`/api/payroll/tax-forms/w3?year=${annualYear}`} download data-testid="link-w3-csv">
-                  <Button variant="outline"><Download className="h-4 w-4 mr-2" />W-3 CSV</Button>
-                </a>
+                <Button
+                  variant="outline"
+                  disabled={busyAction !== null}
+                  onClick={() => handleDownload(
+                    'w2-csv',
+                    `/api/payroll/tax-forms/w2?year=${annualYear}`,
+                    `w2-${annualYear}.csv`,
+                  )}
+                  data-testid="link-w2-csv"
+                >
+                  {busyAction === 'w2-csv'
+                    ? <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    : <Download className="h-4 w-4 mr-2" />}
+                  W-2 CSV
+                </Button>
+                <Button
+                  variant="outline"
+                  disabled={busyAction !== null}
+                  onClick={() => handleDownload(
+                    'w3-csv',
+                    `/api/payroll/tax-forms/w3?year=${annualYear}`,
+                    `w3-${annualYear}.csv`,
+                  )}
+                  data-testid="link-w3-csv"
+                >
+                  {busyAction === 'w3-csv'
+                    ? <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                    : <Download className="h-4 w-4 mr-2" />}
+                  W-3 CSV
+                </Button>
               </div>
             </div>
             <p className="text-xs text-muted-foreground mt-3">
@@ -130,9 +213,21 @@ export default function PayrollTaxForms() {
                   <SelectContent>{YEARS.map(y => <SelectItem key={y} value={String(y)}>{y}</SelectItem>)}</SelectContent>
                 </Select>
               </div>
-              <a href={`/api/payroll/tax-forms/1099-nec?year=${annualYear}`} download data-testid="link-1099-csv">
-                <Button variant="outline"><Download className="h-4 w-4 mr-2" />1099-NEC CSV</Button>
-              </a>
+              <Button
+                variant="outline"
+                disabled={busyAction !== null}
+                onClick={() => handleDownload(
+                  '1099-csv',
+                  `/api/payroll/tax-forms/1099-nec?year=${annualYear}`,
+                  `1099-nec-${annualYear}.csv`,
+                )}
+                data-testid="link-1099-csv"
+              >
+                {busyAction === '1099-csv'
+                  ? <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  : <Download className="h-4 w-4 mr-2" />}
+                1099-NEC CSV
+              </Button>
             </div>
             <p className="text-xs text-muted-foreground mt-3">
               Only contractors with $600+ in total NEC for the year are included. For IRS FIRE electronic submission, use the 1099-NEC FIRE e-file option in{' '}

@@ -42,13 +42,13 @@ function bucketFor(label: string): string {
     l.includes('federal income tax') ||
     l.includes('social security') ||
     l === 'medicare' ||
-    l.includes("add'l medicare") ||
+    (l.includes('medicare') && (l.includes('add') || l.includes('additional'))) ||
     l.includes('employer ss') ||
     l.includes('employer medicare')
   ) return 'irs-941';
-  if (l.includes('wa') || l.includes('pfml') || l.includes('cares') || l.includes('suta') || l.includes('sui')) return 'wa-esd';
-  // Generic state income tax (non-WA states, e.g. CA, NY)
-  if (l.includes('(employer)') || l.includes('income tax') || l.includes('state')) return 'state-other';
+  if (l.includes('washington') || l.includes('us-wa') || /\bwa\b/.test(l) || l.includes('pfml') || l.includes('paid family') || l.includes('cares')) return 'wa-esd';
+  // Generic state income tax / SUTA (non-WA states, e.g. CA, NY)
+  if (l.includes('(employer)') || l.includes('income tax') || l.includes('state') || l.includes('suta') || l.includes('sui')) return 'state-other';
   return 'other';
 }
 

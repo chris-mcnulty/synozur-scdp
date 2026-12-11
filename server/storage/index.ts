@@ -96,6 +96,7 @@ import {
   type PayrollAuditLog, type InsertPayrollAuditLog,
   type PayrollPtoBalance,
   type PayrollAchOriginator, type InsertPayrollAchOriginator,
+  type PayrollTaxRemittance, type PayrollTaxAgencyBucket, type PayrollTaxRemittanceStatus,
   type PayrollReimbursementLine,
   type EntityOwner, type InsertEntityOwner,
   type DistributionPolicy, type InsertDistributionPolicy,
@@ -1330,6 +1331,13 @@ export interface IStorage {
   buildGlExport(tenantId: string, runId: string): Promise<Array<{ accountNumber: string; accountName: string; debitCents: number; creditCents: number; memo: string }>>;
   scheduleBLiabilities(tenantId: string, startDate: string, endDate: string): Promise<Array<{ date: string; liabilityCents: number }>>;
   taxTotals(tenantId: string, startDate: string, endDate: string): Promise<any>;
+  listTaxRemittances(tenantId: string, taxYear: number, quarter?: number): Promise<PayrollTaxRemittance[]>;
+  getTaxRemittance(tenantId: string, taxYear: number, quarter: number, agencyBucket: PayrollTaxAgencyBucket): Promise<PayrollTaxRemittance | undefined>;
+  getTaxRemittanceById(tenantId: string, id: string): Promise<PayrollTaxRemittance | undefined>;
+  upsertTaxRemittance(tenantId: string, data: { taxYear: number; quarter: number; agencyBucket: PayrollTaxAgencyBucket; status: PayrollTaxRemittanceStatus; amountPaidCents: number; paymentDate?: string | null; confirmationReference?: string | null; notes?: string | null }, actorUserId: string): Promise<PayrollTaxRemittance>;
+  updateTaxRemittance(tenantId: string, id: string, data: Partial<{ status: PayrollTaxRemittanceStatus; amountPaidCents: number; paymentDate: string | null; confirmationReference: string | null; notes: string | null }>, actorUserId: string): Promise<PayrollTaxRemittance | undefined>;
+  deleteTaxRemittance(tenantId: string, id: string): Promise<PayrollTaxRemittance | undefined>;
+  getTaxRequirements(tenantId: string, year: number, quarter: number | null): Promise<any>;
   accruePtoForRun(tenantId: string, runId: string): Promise<void>;
   listPaystubsForEmployee(tenantId: string, employeeId: string): Promise<any[]>;
   getPaystubForEmployee(tenantId: string, employeeId: string, runId: string): Promise<{ run: PayrollRun; item: PayrollRunItem } | null>;

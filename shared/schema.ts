@@ -5796,6 +5796,44 @@ export const insertPayrollAuditLogSchema = createInsertSchema(payrollAuditLog).o
 export type InsertPayrollAuditLog = Omit<typeof payrollAuditLog.$inferInsert, 'id' | 'occurredAt'>;
 export type PayrollAuditLog = typeof payrollAuditLog.$inferSelect;
 
+export const payrollTaxAgencyBucketEnum = z.enum(['irs-941', 'irs-futa', 'wa-esd', 'state-other']);
+export type PayrollTaxAgencyBucket = z.infer<typeof payrollTaxAgencyBucketEnum>;
+
+export const payrollTaxRemittanceStatusEnum = z.enum(['unpaid', 'paid', 'verified']);
+export type PayrollTaxRemittanceStatus = z.infer<typeof payrollTaxRemittanceStatusEnum>;
+
+// Quarterly payroll tax payment confirmations per agency bucket.
+// Lets admins track whether reserved Federal (IRS 941, FUTA) and State
+// (WA ESD, other state agencies) payroll taxes have been remitted and
+// verified against accountant/bank receipts.
+export const payrollTaxRemittances = pgTable("payroll_tax_remittances", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  tenantId: varchar("tenant_id").notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  taxYear: integer("tax_year").notNull(),
+  quarter: integer("quarter").notNull(), // 1..4
+  agencyBucket: varchar("agency_bucket", { length: 32 }).notNull(), // irs-941 | irs-futa | wa-esd | state-other
+  status: varchar("status", { length: 16 }).notNull().default('unpaid'), // unpaid | paid | verified
+  amountPaidCents: integer("amount_paid_cents").notNull().default(0),
+  paymentDate: date("payment_date"),
+  confirmationReference: varchar("confirmation_reference", { length: 128 }),
+  notes: text("notes"),
+  recordedBy: varchar("recorded_by").references(() => users.id),
+  verifiedBy: varchar("verified_by").references(() => users.id),
+  verifiedAt: timestamp("verified_at"),
+  createdAt: timestamp("created_at").notNull().default(sql`now()`),
+  updatedAt: timestamp("updated_at").notNull().default(sql`now()`),
+}, (t) => ({
+  uniqTenantPeriodAgency: uniqueIndex("uq_payroll_tax_remit_tenant_yr_q_agency")
+    .on(t.tenantId, t.taxYear, t.quarter, t.agencyBucket),
+  tenantYearIdx: index("idx_payroll_tax_remit_tenant_yr").on(t.tenantId, t.taxYear),
+}));
+
+export const insertPayrollTaxRemittanceSchema = createInsertSchema(payrollTaxRemittances).omit({
+  id: true, createdAt: true, updatedAt: true, verifiedAt: true,
+});
+export type InsertPayrollTaxRemittance = z.infer<typeof insertPayrollTaxRemittanceSchema>;
+export type PayrollTaxRemittance = typeof payrollTaxRemittances.$inferSelect;
+
 // -------------------------------------------------------------------------
 // Quarterly profit distribution (owners + FTE bonus pool).
 // See docs/design/quarterly-profit-distribution.md.
